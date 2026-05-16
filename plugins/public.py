@@ -61,7 +61,7 @@ async def run(bot, message):
 
         if "live" in mode_msg.text.lower() or "2" in mode_msg.text:
             continuous = True
-            last_msg_id = 1000000 # Just a high number, but loop will be infinite/wait
+            last_msg_id = 1000000
         else:
             limit_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_LIMIT)
             if limit_msg.text.startswith('/'):
@@ -69,28 +69,23 @@ async def run(bot, message):
                  return
 
             if limit_msg.text.lower() == "all":
-                 last_msg_id = 0 # 0 usually means no limit in some contexts, but let's use a very high number if iter logic relies on it?
-                 # iter_messages: if limit > 0, it iterates until limit.
-                 # If we want ALL, we should use a high number or verify how 0 is handled.
-                 # In test.py: new_diff = min(200, limit - current).
-                 # If limit is 0, 0-0 = 0. new_diff <= 0. Return.
-                 # So we need a high number.
                  last_msg_id = 10000000
             elif not limit_msg.text.isdigit():
                  await message.reply("Invalid number.")
                  return
             else:
-                 last_msg_id = int(limit_msg.text) # Using last_msg_id as limit/count
+                 last_msg_id = int(limit_msg.text)
 
     elif fromid.text and not fromid.forward_date:
-        regex = re.compile(r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?(\d+|[a-zA-Z_0-9]+)/(\d+)$")
-        match = regex.match(fromid.text.replace("?single", ""))
+        # FIX: Added (?:\d+/)? to support topic/thread links like t.me/c/CHAT_ID/TOPIC_ID/MSG_ID
+        regex = re.compile(r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?(\d+|[a-zA-Z_0-9]+)/(?:\d+/)?(\d+)$")
+        match = regex.search(fromid.text.replace("?single", ""))
         if not match:
             return await message.reply('Invalid link')
         chat_id = match.group(4)
         last_msg_id = int(match.group(5))
         if chat_id.isnumeric():
-            chat_id  = int(("-100" + chat_id))
+            chat_id = int(("-100" + chat_id))
     elif fromid.forward_from_chat.type in [enums.ChatType.CHANNEL]:
         last_msg_id = fromid.forward_from_message_id
         chat_id = fromid.forward_from_chat.username or fromid.forward_from_chat.id
@@ -103,8 +98,6 @@ async def run(bot, message):
     if chat_id != "me":
         try:
             title = (await bot.get_chat(chat_id)).title
-      #  except ChannelInvalid:
-            #return await fromid.reply("**Given source chat is copyrighted channel/group. you can't forward messages from there**")
         except (PrivateChat, ChannelPrivate, ChannelInvalid):
             title = "private" if fromid.text else fromid.forward_from_chat.title
         except (UsernameInvalid, UsernameNotModified):
