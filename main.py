@@ -84,7 +84,9 @@ async def web_server():
     app.add_routes([web.get('/', handle)])
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get('PORT', 8080))
+    
+    # CRITICAL CHANGE: Default to 7860 for Hugging Face Spaces compatibility
+    port = int(os.environ.get('PORT', 7860)) 
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
     logging.info(f"Web server started on port {port}")
@@ -93,7 +95,8 @@ async def ping_server():
     while True:
         await asyncio.sleep(300) # Ping every 5 minutes
         try:
-            port = int(os.environ.get('PORT', 8080))
+            # CRITICAL CHANGE: Match the fallback port here as well
+            port = int(os.environ.get('PORT', 7860))
             url = f'http://127.0.0.1:{port}'
             async with aiohttp.ClientSession() as session:
                 async with session.get(url) as resp:
