@@ -5,9 +5,10 @@ from config import temp
 from .test import CLIENT, start_clone_bot
 from translation import Translation
 from pyrogram import Client, filters 
-# Ensure this function is actually available if you use it:
+# Ensure this function is available if you use it:
 # from pyropatch.utils import unpack_new_file_id
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.errors import PeerIdInvalid, ChannelInvalid
 
 CLIENT = CLIENT()
 COMPLETED_BTN = InlineKeyboardMarkup(
@@ -33,26 +34,30 @@ async def unequify(client, message):
    if target.text.startswith("/"):
       return await message.reply("**process cancelled !**")
    
-   elif target.text:
-      # FIXED REGEX: Robustly handles /c/chat_id/message_id AND /c/chat_id/topic_id/message_id
+   chat_id = None
+   last_msg_id = None
+
+   if target.text:
+      # Enhanced Regex to rigidly separate Chat ID, Topic ID, and Message ID
       regex = re.compile(r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?([\w-]+)/(?:(\d+)/)?(\d+)(?:\?single)?$")
       match = regex.search(target.text.strip())
       if not match:
-         return await message.reply('**Invalid link**')
+         return await message.reply('**Invalid link format**')
       
-      chat_id = match.group(4)
-      # If group 5 exists, group 5 was the topic ID and group 6 is the true message_id.
-      # If group 5 doesn't exist, group 6 is still the true message_id.
+      raw_chat_id = match.group(4)
       last_msg_id = int(match.group(6)) if match.group(5) else int(match.group(6))
       
-      if chat_id.isnumeric():
-         chat_id = int(("-100" + chat_id))
+      if raw_chat_id.isnumeric():
+         # Accounts for modern 10-digit and standard 64-bit Telegram IDs cleanly
+         chat_id = int(f"-100{raw_chat_id}")
+      else:
+         chat_id = str(raw_chat_id)
          
    elif target.forward_from_chat and target.forward_from_chat.type in ['channel', 'supergroup']:
         last_msg_id = target.forward_from_message_id
         chat_id = target.forward_from_chat.username or target.forward_from_chat.id
    else:
-        return await message.reply_text("**invalid !**")
+        return await message.reply_text("**invalid target reference!**")
         
    confirm = await client.ask(user_id, text="**send /yes to start the process and /no to cancel this process**")
    if confirm.text.lower() == '/no':
@@ -62,13 +67,24 @@ async def unequify(client, message):
    try:
       bot = await start_clone_bot(CLIENT.client(_bot))
    except Exception as e:
-      return await sts.edit(e)
-      
+      return await sts.edit(f"**Failed to start clone bot:**\n`{e}`")
+   
+   # Resolve Peer/Chat explicitly to handle modern 10-digit ID routing issues
    try:
-       k = await bot.send_message(chat_id, text="testing")
+       target_chat = await bot.get_chat(chat_id)
+       chat_id = target_chat.id  # Re-assigns internal signed 64-bit ID natively
+   except (PeerIdInvalid, ChannelInvalid):
+       await sts.edit(f"**Error:** Your userbot cannot access this chat ID. Ensure it is a member/admin there.")
+       return await bot.stop()
+   except Exception as e:
+       await sts.edit(f"**Error resolving chat:**\n`{e}`")
+       return await bot.stop()
+
+   try:
+       k = await bot.send_message(chat_id, text="`Testing permissions...`")
        await k.delete()
-   except:
-       await sts.edit(f"**please make your [userbot](t.me/{_bot['username']}) admin in target chat with full permissions**")
+   except Exception as e:
+       await sts.edit(f"**please make your userbot admin in target chat with full permissions**\n`Details: {e}`")
        return await bot.stop()
        
    MESSAGES = []
@@ -78,16 +94,21 @@ async def unequify(client, message):
    
    try:
      await sts.edit(Translation.DUPLICATE_TEXT.format(total, deleted, "ᴘʀᴏɢʀᴇssɪɴɢ"), reply_markup=CANCEL_BTN)
-     async for message in bot.search_messages(chat_id=chat_id, filter="document"):
+     
+     # Iterating messages using verified target internal ID mapping
+     async for msg in bot.search_messages(chat_id=chat_id, filter="document"):
         if temp.CANCEL.get(user_id) == True:
            await sts.edit(Translation.DUPLICATE_TEXT.format(total, deleted, "ᴄᴀɴᴄᴇʟʟᴇᴅ"), reply_markup=COMPLETED_BTN)
            return await bot.stop()
            
-        file = message.document
+        if not msg.document:
+           continue
+           
+        file = msg.document
         file_id = unpack_new_file_id(file.file_id) 
         
         if file_id in MESSAGES:
-           DUPLICATE.append(message.id)
+           DUPLICATE.append(msg.id)
         else:
            MESSAGES.append(file_id)
            
@@ -107,7 +128,7 @@ async def unequify(client, message):
         
    except Exception as e:
        temp.lock[user_id] = False 
-       await sts.edit(f"**ERROR**\n`{e}`")
+       await sts.edit(f"**ERROR RUNNING TASK**\n`{e}`")
        return await bot.stop()
        
    temp.lock[user_id] = False
