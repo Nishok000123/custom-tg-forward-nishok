@@ -1,3 +1,16 @@
+---
+title: Auto Forward Bot V2
+emoji: 🤖
+colorFrom: blue
+colorTo: green
+sdk: docker
+pinned: false
+---
+
+
+
+
+
 # Advance Content Saver Bot
 
 Advance Telegram Bot that can work as Message/Files Forwarder from Restricted or Non-Restricted Channels/Groups/Bots. It can save files even if the channel have restrictions of forwarding or else.
