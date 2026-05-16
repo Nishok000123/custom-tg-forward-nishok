@@ -38,7 +38,7 @@ async def unequify(client, message):
    last_msg_id = None
 
    if target.text:
-      # Enhanced Regex to rigidly separate Chat ID, Topic ID, and Message ID
+      # Advanced regex supporting standard, album (?single), and topic URLs
       regex = re.compile(r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?([\w-]+)/(?:(\d+)/)?(\d+)(?:\?single)?$")
       match = regex.search(target.text.strip())
       if not match:
@@ -48,7 +48,7 @@ async def unequify(client, message):
       last_msg_id = int(match.group(6)) if match.group(5) else int(match.group(6))
       
       if raw_chat_id.isnumeric():
-         # Accounts for modern 10-digit and standard 64-bit Telegram IDs cleanly
+         # Bypasses Pyrogram's prefix parser by creating a strict 64-bit signed integer channel ID
          chat_id = int(f"-100{raw_chat_id}")
       else:
          chat_id = str(raw_chat_id)
@@ -69,19 +69,34 @@ async def unequify(client, message):
    except Exception as e:
       return await sts.edit(f"**Failed to start clone bot:**\n`{e}`")
    
-   # Resolve Peer/Chat explicitly to handle modern 10-digit ID routing issues
+   # Force peer resolution via the userbot session API directly
    try:
-       target_chat = await bot.get_chat(chat_id)
-       chat_id = target_chat.id  # Re-assigns internal signed 64-bit ID natively
+       # Using raw peer resolution bypasses internal string conversion logic blocks
+       resolved_peer = await bot.resolve_peer(chat_id)
+       
+       # Convert the resolved peer type back into an API-safe integer
+       if hasattr(resolved_peer, 'channel_id'):
+           chat_id = int(f"-100{resolved_peer.channel_id}")
+       elif hasattr(resolved_peer, 'chat_id'):
+           chat_id = -int(resolved_peer.chat_id)
+       elif hasattr(resolved_peer, 'user_id'):
+           chat_id = int(resolved_peer.user_id)
+           
    except (PeerIdInvalid, ChannelInvalid):
-       await sts.edit(f"**Error:** Your userbot cannot access this chat ID. Ensure it is a member/admin there.")
+       await sts.edit(f"**Error:** Userbot session cannot view this channel ID natively. Ensure membership.")
        return await bot.stop()
    except Exception as e:
-       await sts.edit(f"**Error resolving chat:**\n`{e}`")
-       return await bot.stop()
+       # Fallback to direct resolution if resolve_peer fails on username configurations
+       try:
+           target_chat = await bot.get_chat(chat_id)
+           chat_id = target_chat.id
+       except Exception as ex:
+           await sts.edit(f"**Error resolving chat parameters:**\n`{e}`\n`Fallback: {ex}`")
+           return await bot.stop()
 
    try:
-       k = await bot.send_message(chat_id, text="`Testing permissions...`")
+       # Verify message retrieval access in target peer environment
+       k = await bot.send_message(chat_id, text="`Testing sync...`")
        await k.delete()
    except Exception as e:
        await sts.edit(f"**please make your userbot admin in target chat with full permissions**\n`Details: {e}`")
@@ -95,7 +110,6 @@ async def unequify(client, message):
    try:
      await sts.edit(Translation.DUPLICATE_TEXT.format(total, deleted, "ᴘʀᴏɢʀᴇssɪɴɢ"), reply_markup=CANCEL_BTN)
      
-     # Iterating messages using verified target internal ID mapping
      async for msg in bot.search_messages(chat_id=chat_id, filter="document"):
         if temp.CANCEL.get(user_id) == True:
            await sts.edit(Translation.DUPLICATE_TEXT.format(total, deleted, "ᴄᴀɴᴄᴇʟʟᴇᴅ"), reply_markup=COMPLETED_BTN)
@@ -128,7 +142,7 @@ async def unequify(client, message):
         
    except Exception as e:
        temp.lock[user_id] = False 
-       await sts.edit(f"**ERROR RUNNING TASK**\n`{e}`")
+       await sts.edit(f"**ERROR RUNNING ITERATION TASK**\n`{e}`")
        return await bot.stop()
        
    temp.lock[user_id] = False
