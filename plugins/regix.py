@@ -330,7 +330,129 @@ async def close(bot, update):
     await update.message.delete()
 
 
+
 # ─── LIVE FORWARD ────────────────────────────────────────────────────────────
+
+async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restart=False):
+    """Watches from_id for new messages and copies them to to_id (no forward tag)."""
+    key = (from_id, to_id)
+    last_id = 0
+    flood_notified = False
+
+    # Seed last_id with current latest message
+    try:
+        async for msg in client.get_chat_history(from_id, limit=1):
+            last_id = msg.id
+    except Exception:
+        last_id = 0
+
+    while key in temp.LIVE_WATCHERS:
+        await asyncio.sleep(3)
+        try:
+            new_msgs = []
+            async for msg in client.get_chat_history(from_id, limit=50):
+                if msg.id <= last_id:
+                    break
+                if msg.empty or msg.service:
+                    continue
+                new_msgs.append(msg)
+
+            # Process in chronological order
+            for msg in reversed(new_msgs):
+                if key not in temp.LIVE_WATCHERS:
+                    break
+                try:
+                    await client.copy_message(
+                        chat_id=to_id,
+                        from_chat_id=from_id,
+                        message_id=msg.id
+                    )
+                    last_id = max(last_id, msg.id)
+                    flood_notified = False
+                    await asyncio.sleep(0.5)
+                except FloodWait as e:
+                    wait = e.value
+                    logger.warning(f"[LiveFwd] FloodWait {wait}s on msg {msg.id}")
+                    # Notify user once per flood event
+                    if not flood_notified:
+                        try:
+                            await notify_bot.send_message(
+                                user_id,
+                                f"⚠️ <b>Live Forward FloodWait</b>\n"
+                                f"From: <code>{from_id}</code> → <code>{to_id}</code>\n"
+                                f"Sleeping <b>{wait}s</b> due to Telegram rate limit. Will resume automatically."
+                            )
+                            flood_notified = True
+                        except Exception:
+                            pass
+                    await asyncio.sleep(wait)
+                    # Retry this message
+                    try:
+                        await client.copy_message(
+                            chat_id=to_id,
+                            from_chat_id=from_id,
+                            message_id=msg.id
+                        )
+                        last_id = max(last_id, msg.id)
+                    except Exception as retry_err:
+                        logger.error(f"[LiveFwd] Retry failed msg {msg.id}: {retry_err}")
+                except Exception as e:
+                    logger.error(f"[LiveFwd] Error msg {msg.id}: {e}")
+                    last_id = max(last_id, msg.id)  # skip broken msg
+
+        except FloodWait as e:
+            wait = e.value
+            logger.warning(f"[LiveFwd] Outer FloodWait {wait}s")
+            if not flood_notified:
+                try:
+                    await notify_bot.send_message(
+                        user_id,
+                        f"⚠️ <b>Live Forward FloodWait</b>\n"
+                        f"From: <code>{from_id}</code> → <code>{to_id}</code>\n"
+                        f"Sleeping <b>{wait}s</b>. Will resume automatically."
+                    )
+                    flood_notified = True
+                except Exception:
+                    pass
+            await asyncio.sleep(wait)
+        except Exception as e:
+            logger.error(f"[LiveFwd] Watcher crashed: {e}")
+            if auto_restart and key in temp.LIVE_WATCHERS:
+                logger.info(f"[LiveFwd] Auto-restarting in 10s...")
+                await asyncio.sleep(10)
+                continue
+            break
+
+    # Cleanup
+    try:
+        await client.stop()
+    except Exception:
+        pass
+    temp.LIVE_WATCHERS.pop(key, None)
+    await db.remove_live_watcher(user_id, from_id, to_id)
+    try:
+        await notify_bot.send_message(user_id, f"🔴 <b>Live forward stopped</b>\n<code>{from_id}</code> → <code>{to_id}</code>")
+    except Exception:
+        pass
+
+
+async def _start_live_watcher(bot, user_id, from_id, to_id, notify=True):
+    """Helper to start a watcher task and register it."""
+    key = (from_id, to_id)
+    if key in temp.LIVE_WATCHERS:
+        return False, "already_running"
+    _bot_data = await db.get_bot(user_id)
+    if not _bot_data:
+        return False, "no_bot"
+    try:
+        client = await start_clone_bot(CLIENT.client(_bot_data))
+    except Exception as e:
+        return False, str(e)
+    temp.LIVE_WATCHERS[key] = {"client": client, "user_id": user_id}
+    await db.save_live_watcher(user_id, from_id, to_id)
+    asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot, auto_restart=True))
+    return True, "ok"
+
 
 @Client.on_message(filters.private & filters.command("live"))
 async def live_forward_setup(bot, message):
@@ -348,105 +470,38 @@ async def live_forward_setup(bot, message):
     except ValueError:
         return await message.reply("Invalid chat IDs. Use numeric IDs.")
 
-    key = (from_id, to_id)
-    if key in temp.LIVE_WATCHERS:
-        return await message.reply("Live watcher already running for this pair. Use /stoplive to stop.")
+    ok, reason = await _start_live_watcher(bot, user_id, from_id, to_id)
+    if not ok:
+        if reason == "already_running":
+            return await message.reply("Live watcher already running for this pair.")
+        elif reason == "no_bot":
+            return await message.reply("No bot added. Use /settings first.")
+        else:
+            return await message.reply(f"Failed to start: <code>{reason}</code>")
 
-    _bot = await db.get_bot(user_id)
-    if not _bot:
-        return await message.reply("No bot added. Use /settings first.")
-
-    try:
-        client = await start_clone_bot(CLIENT.client(_bot))
-    except Exception as e:
-        return await message.reply(f"Bot start error: {e}")
-
-    temp.LIVE_WATCHERS[key] = client
     await message.reply(
         f"✅ <b>Live forward started</b>\n"
         f"From: <code>{from_id}</code>\n"
         f"To: <code>{to_id}</code>\n\n"
-        f"Use /stoplive {from_id} {to_id} to stop."
+        f"No forward tag. Auto-restarts on crash.\n"
+        f"Use /stoplive to manage."
     )
-
-    asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot))
-
-
-async def _live_watcher(client, from_id, to_id, user_id, notify_bot):
-    """Watches from_id for new messages and forwards them to to_id."""
-    key = (from_id, to_id)
-    last_id = None
-
-    # Seed last_id with current latest message
-    try:
-        msgs = await client.get_messages(from_id, list(range(1, 3)))
-        valid = [m for m in msgs if m and not m.empty]
-        if valid:
-            last_id = max(m.id for m in valid)
-        # Get actual latest via history
-        async for msg in client.get_chat_history(from_id, limit=1):
-            last_id = msg.id
-    except Exception:
-        last_id = 0
-
-    while key in temp.LIVE_WATCHERS:
-        await asyncio.sleep(3)  # poll every 3 seconds
-        try:
-            async for msg in client.get_chat_history(from_id, limit=50):
-                if msg.id <= last_id:
-                    break
-                if msg.empty or msg.service:
-                    continue
-                try:
-                    await client.forward_messages(
-                        chat_id=to_id,
-                        from_chat_id=from_id,
-                        message_ids=msg.id
-                    )
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                except Exception as e:
-                    print(f"Live fwd error msg {msg.id}: {e}")
-            # Update last_id
-            async for msg in client.get_chat_history(from_id, limit=1):
-                if msg.id > last_id:
-                    last_id = msg.id
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-        except Exception as e:
-            print(f"Live watcher error: {e}")
-            break
-
-    try:
-        await client.stop()
-    except Exception:
-        pass
-    temp.LIVE_WATCHERS.pop(key, None)
-    try:
-        await notify_bot.send_message(user_id, f"🔴 Live forward stopped: {from_id} → {to_id}")
-    except Exception:
-        pass
 
 
 @Client.on_message(filters.private & filters.command("stoplive"))
 async def stop_live(bot, message):
-    """Stop a live watcher: /stoplive <from_chat_id> <to_chat_id>"""
+    """Stop a live watcher: /stoplive OR /stoplive <from_id> <to_id>"""
+    user_id = message.from_user.id
     args = message.text.split()
-    if len(args) == 1:
-        # Stop all watchers for this user (no easy way to filter by user, stop all)
-        if not temp.LIVE_WATCHERS:
-            return await message.reply("No live watchers running.")
-        for key in list(temp.LIVE_WATCHERS.keys()):
-            temp.LIVE_WATCHERS.pop(key, None)
-        return await message.reply("All live watchers stopped.")
-    if len(args) != 3:
-        return await message.reply("Usage: /stoplive <from_chat_id> <to_chat_id>")
-    try:
-        key = (int(args[1]), int(args[2]))
-    except ValueError:
-        return await message.reply("Invalid chat IDs.")
-    if key not in temp.LIVE_WATCHERS:
-        return await message.reply("No live watcher found for that pair.")
-    temp.LIVE_WATCHERS.pop(key, None)
-    await message.reply("✅ Live watcher stopped.")
 
+    if len(args) == 1:
+        # Show all watchers with stop buttons
+        user_watchers = [(k, v) for k, v in temp.LIVE_WATCHERS.items() if v.get("user_id") == user_id]
+        if not user_watchers:
+            return await message.reply("No live watchers running.")
+        buttons = []
+        text = "<b>Active Live Watchers:</b>\n\n"
+        for i, ((fid, tid), _) in enumerate(user_watchers, 1):
+            text += f"{i}. <code>{fid}</code> → <code>{tid}</code>\n"
+            buttons.append([InlineKeyboardButton(
+                f"🔴 Stop {i}", callback_dat
