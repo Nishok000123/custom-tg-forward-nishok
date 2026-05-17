@@ -17,6 +17,7 @@ class Database:
         self.col = self.db.users
         self.nfy = self.db.notify
         self.chl = self.db.channels 
+        self.live = self.db.live_watchers
         
     def new_user(self, id, name):
         return dict(
@@ -168,4 +169,15 @@ class Database:
     async def get_all_frwd(self):
        return self.nfy.find({})
      
+    async def save_live_watcher(self, user_id: int, from_id: int, to_id: int):
+        key = {"user_id": user_id, "from_id": from_id, "to_id": to_id}
+        await self.live.update_one(key, {"$set": key}, upsert=True)
+
+    async def remove_live_watcher(self, user_id: int, from_id: int, to_id: int):
+        await self.live.delete_many({"user_id": user_id, "from_id": from_id, "to_id": to_id})
+
+    async def get_all_live_watchers(self):
+        return self.live.find({})
+
 db = Database(Config.DATABASE_URI, Config.DATABASE_NAME)
+
