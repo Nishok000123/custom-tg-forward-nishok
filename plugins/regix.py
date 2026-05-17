@@ -22,10 +22,11 @@ TEXT = Translation.TEXT
 @Client.on_callback_query(filters.regex(r'^start_public'))
 async def pub_(bot, message):
     user = message.from_user.id
-    temp.CANCEL[user] = False
     frwd_id = message.data.split("_")[2]
-    if temp.lock.get(user) and str(temp.lock.get(user))=="True":
-      return await message.answer("please wait until previous task complete", show_alert=True)
+    temp.CANCEL[frwd_id] = False
+    active_tasks = temp.lock.get(user, [])
+    if len(active_tasks) >= 3:
+      return await message.answer("Max 3 concurrent forwards running. Cancel one first.", show_alert=True)
     sts = STS(frwd_id)
     if not sts.verify():
       await message.answer("your are clicking on my old button", show_alert=True)
@@ -47,13 +48,13 @@ async def pub_(bot, message):
        await client.get_messages(sts.get("FROM"), 1)
     except:
        await msg_edit(m, f"**Source chat may be a private channel / group. Use userbot (user must be member over there) or  if Make Your [Bot](t.me/{_bot['username']}) an admin over there**", retry_btn(frwd_id), True)
-       return await stop(client, user)
+       return await stop(client, user, frwd_id)
     try:
        k = await client.send_message(i.TO, "Testing")
        await k.delete()
     except:
        await msg_edit(m, f"**Please Make Your [UserBot / Bot](t.me/{_bot['username']}) Admin In Target Channel With Full Permissions**", retry_btn(frwd_id), True)
-       return await stop(client, user)
+       return await stop(client, user, frwd_id)
     temp.forwardings += 1
     await db.add_frwd(user)
     await send(client, user, "<b>ғᴏʀᴡᴀʀᴅɪɴɢ sᴛᴀʀᴛᴇᴅ <a href=https://t.me/dev_gagan>Dev Gagan</a></b>")
@@ -61,8 +62,10 @@ async def pub_(bot, message):
     sleep = 0.5 if _bot['is_bot'] else 2
     await msg_edit(m, "<code>Processing...</code>") 
     temp.IS_FRWD_CHAT.append(i.TO)
-    temp.lock[user] = locked = True
-    if locked:
+    if user not in temp.lock:
+        temp.lock[user] = []
+    temp.lock[user].append(frwd_id)
+    if True:
         try:
           MSG = []
           pling=0
@@ -113,11 +116,11 @@ async def pub_(bot, message):
         except Exception as e:
             await msg_edit(m, f'<b>ERROR:</b>\n<code>{e}</code>', wait=True)
             temp.IS_FRWD_CHAT.remove(sts.TO)
-            return await stop(client, user)
+            return await stop(client, user, frwd_id)
         temp.IS_FRWD_CHAT.remove(sts.TO)
         await send(client, user, "<b>🎉 ғᴏʀᴡᴀᴅɪɴɢ ᴄᴏᴍᴘʟᴇᴛᴇᴅ 🥀 <a href=https://t.me/dev_gagan>SUPPORT</a>🥀</b>")
         await edit(m, 'Completed', "completed", sts) 
-        await stop(client, user)
+        await stop(client, user, frwd_id)
             
 async def copy(bot, msg, m, sts):
    try:                                  
@@ -213,26 +216,34 @@ async def edit(msg, title, status, sts):
          InlineKeyboardButton('Updates', url='https://t.me/dev_gagan')]
          )
    else:
-      button.append([InlineKeyboardButton('• ᴄᴀɴᴄᴇʟ', 'terminate_frwd')])
+      button.append([InlineKeyboardButton('• ᴄᴀɴᴄᴇʟ', f'terminate_frwd#{i.id}')])
    await msg_edit(msg, text, InlineKeyboardMarkup(button))
    
 async def is_cancelled(client, user, msg, sts):
-   if temp.CANCEL.get(user)==True:
-      temp.IS_FRWD_CHAT.remove(sts.TO)
+   frwd_id = sts.id
+   if temp.CANCEL.get(frwd_id)==True:
+      if sts.TO in temp.IS_FRWD_CHAT:
+         temp.IS_FRWD_CHAT.remove(sts.TO)
       await edit(msg, "Cancelled", "completed", sts)
       await send(client, user, "<b>❌ Forwarding Process Cancelled</b>")
-      await stop(client, user)
+      await stop(client, user, frwd_id)
       return True 
    return False 
 
-async def stop(client, user):
+async def stop(client, user, frwd_id=None):
    try:
      await client.stop()
    except:
      pass 
    await db.rmve_frwd(user)
    temp.forwardings -= 1
-   temp.lock[user] = False 
+   if frwd_id and user in temp.lock:
+       try:
+           temp.lock[user].remove(frwd_id)
+       except ValueError:
+           pass
+   if frwd_id:
+       temp.CANCEL.pop(frwd_id, None)
     
 async def send(bot, user, text):
    try:
@@ -286,11 +297,18 @@ def TimeFormatter(milliseconds: int) -> str:
 def retry_btn(id):
     return InlineKeyboardMarkup([[InlineKeyboardButton('♻️ RETRY ♻️', f"start_public_{id}")]])
 
-@Client.on_callback_query(filters.regex(r'^terminate_frwd$'))
+@Client.on_callback_query(filters.regex(r'^terminate_frwd'))
 async def terminate_frwding(bot, m):
-    user_id = m.from_user.id 
-    temp.lock[user_id] = False
-    temp.CANCEL[user_id] = True 
+    # callback_data = "terminate_frwd#{frwd_id}"
+    parts = m.data.split("#")
+    if len(parts) > 1:
+        frwd_id = parts[1]
+        temp.CANCEL[frwd_id] = True
+    else:
+        # fallback: cancel all tasks for user
+        user_id = m.from_user.id
+        for fid in temp.lock.get(user_id, []):
+            temp.CANCEL[fid] = True
     await m.answer("Forwarding cancelled !", show_alert=True)
           
 @Client.on_callback_query(filters.regex(r'^fwrdstatus'))
@@ -310,3 +328,125 @@ async def status_msg(bot, msg):
 async def close(bot, update):
     await update.answer()
     await update.message.delete()
+
+
+# ─── LIVE FORWARD ────────────────────────────────────────────────────────────
+
+@Client.on_message(filters.private & filters.command("live"))
+async def live_forward_setup(bot, message):
+    """Start a live forward watcher: /live <from_chat_id> <to_chat_id>"""
+    user_id = message.from_user.id
+    args = message.text.split()
+    if len(args) != 3:
+        return await message.reply(
+            "<b>Usage:</b> <code>/live from_chat_id to_chat_id</code>\n"
+            "Example: <code>/live -1001234567890 -1009876543210</code>"
+        )
+    try:
+        from_id = int(args[1])
+        to_id = int(args[2])
+    except ValueError:
+        return await message.reply("Invalid chat IDs. Use numeric IDs.")
+
+    key = (from_id, to_id)
+    if key in temp.LIVE_WATCHERS:
+        return await message.reply("Live watcher already running for this pair. Use /stoplive to stop.")
+
+    _bot = await db.get_bot(user_id)
+    if not _bot:
+        return await message.reply("No bot added. Use /settings first.")
+
+    try:
+        client = await start_clone_bot(CLIENT.client(_bot))
+    except Exception as e:
+        return await message.reply(f"Bot start error: {e}")
+
+    temp.LIVE_WATCHERS[key] = client
+    await message.reply(
+        f"✅ <b>Live forward started</b>\n"
+        f"From: <code>{from_id}</code>\n"
+        f"To: <code>{to_id}</code>\n\n"
+        f"Use /stoplive {from_id} {to_id} to stop."
+    )
+
+    asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot))
+
+
+async def _live_watcher(client, from_id, to_id, user_id, notify_bot):
+    """Watches from_id for new messages and forwards them to to_id."""
+    key = (from_id, to_id)
+    last_id = None
+
+    # Seed last_id with current latest message
+    try:
+        msgs = await client.get_messages(from_id, list(range(1, 3)))
+        valid = [m for m in msgs if m and not m.empty]
+        if valid:
+            last_id = max(m.id for m in valid)
+        # Get actual latest via history
+        async for msg in client.get_chat_history(from_id, limit=1):
+            last_id = msg.id
+    except Exception:
+        last_id = 0
+
+    while key in temp.LIVE_WATCHERS:
+        await asyncio.sleep(3)  # poll every 3 seconds
+        try:
+            async for msg in client.get_chat_history(from_id, limit=50):
+                if msg.id <= last_id:
+                    break
+                if msg.empty or msg.service:
+                    continue
+                try:
+                    await client.forward_messages(
+                        chat_id=to_id,
+                        from_chat_id=from_id,
+                        message_ids=msg.id
+                    )
+                except FloodWait as e:
+                    await asyncio.sleep(e.value)
+                except Exception as e:
+                    print(f"Live fwd error msg {msg.id}: {e}")
+            # Update last_id
+            async for msg in client.get_chat_history(from_id, limit=1):
+                if msg.id > last_id:
+                    last_id = msg.id
+        except FloodWait as e:
+            await asyncio.sleep(e.value)
+        except Exception as e:
+            print(f"Live watcher error: {e}")
+            break
+
+    try:
+        await client.stop()
+    except Exception:
+        pass
+    temp.LIVE_WATCHERS.pop(key, None)
+    try:
+        await notify_bot.send_message(user_id, f"🔴 Live forward stopped: {from_id} → {to_id}")
+    except Exception:
+        pass
+
+
+@Client.on_message(filters.private & filters.command("stoplive"))
+async def stop_live(bot, message):
+    """Stop a live watcher: /stoplive <from_chat_id> <to_chat_id>"""
+    args = message.text.split()
+    if len(args) == 1:
+        # Stop all watchers for this user (no easy way to filter by user, stop all)
+        if not temp.LIVE_WATCHERS:
+            return await message.reply("No live watchers running.")
+        for key in list(temp.LIVE_WATCHERS.keys()):
+            temp.LIVE_WATCHERS.pop(key, None)
+        return await message.reply("All live watchers stopped.")
+    if len(args) != 3:
+        return await message.reply("Usage: /stoplive <from_chat_id> <to_chat_id>")
+    try:
+        key = (int(args[1]), int(args[2]))
+    except ValueError:
+        return await message.reply("Invalid chat IDs.")
+    if key not in temp.LIVE_WATCHERS:
+        return await message.reply("No live watcher found for that pair.")
+    temp.LIVE_WATCHERS.pop(key, None)
+    await message.reply("✅ Live watcher stopped.")
+
