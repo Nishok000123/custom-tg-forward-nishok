@@ -300,7 +300,7 @@ def _parse_interval(text: str) -> int:
 
 
 async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
-    """Run a scheduled forward repeatedly at the given interval."""
+    """Run a scheduled forward repeatedly at the given interval, resuming from last position."""
     from_id = data["from_id"]
     to_id = data["to_id"]
     interval = data["interval_seconds"]
@@ -308,7 +308,6 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
     to_msg = data.get("to_msg", 0)
 
     while sched_id in SCHEDULE_TASKS:
-        # Get bot/session for user
         bot_data = await db.get_bot(user_id)
         if not bot_data:
             logger.error(f"[Schedule {sched_id}] No bot found for user {user_id}")
@@ -324,12 +323,24 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
         forwarded = 0
         failed = 0
         try:
+            # Reload data fresh from DB to get latest last_forwarded_id
+            fresh = await db.sched.find_one({"sched_id": sched_id})
+            if fresh:
+                data = fresh
+
+            # Resume from where we left off
+            resume_from = data.get("last_forwarded_id", from_msg - 1) + 1
+
             if to_msg == 0:
-                # Get latest message id
                 async for msg in client.get_chat_history(from_id, limit=1):
                     to_msg = msg.id
 
-            for msg_id in range(from_msg, to_msg + 1):
+            if resume_from > to_msg:
+                # Completed full range — reset for next cycle
+                resume_from = from_msg
+                await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": from_msg - 1})
+
+            for msg_id in range(resume_from, to_msg + 1):
                 if sched_id not in SCHEDULE_TASKS:
                     break
                 try:
@@ -339,14 +350,23 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                         message_id=msg_id
                     )
                     forwarded += 1
+                    # Save progress after every message
+                    await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
                     await asyncio.sleep(0.5)
                 except FloodWait as e:
                     await bot.send_message(
                         user_id,
-                        f"⚠️ <b>Schedule FloodWait</b> [{sched_id}]\n"
-                        f"Sleeping {e.value}s. Will resume."
+                        f"⚠️ <b>Schedule FloodWait</b> [<code>{sched_id}</code>]\n"
+                        f"Sleeping {e.value}s. Progress saved — will resume from msg {msg_id}."
                     )
                     await asyncio.sleep(e.value)
+                    # Retry same message
+                    try:
+                        await client.copy_message(chat_id=to_id, from_chat_id=from_id, message_id=msg_id)
+                        forwarded += 1
+                        await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
+                    except Exception:
+                        failed += 1
                 except Exception:
                     failed += 1
 
@@ -364,7 +384,6 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
             except Exception:
                 pass
 
-        # Wait for next interval
         await asyncio.sleep(interval)
 
 
@@ -446,3 +465,4 @@ async def restore_schedules(bot):
             logger.info(f"[AutoRestart] Restored {count} schedule(s) from DB.")
     except Exception as e:
         logger.error(f"[AutoRestart] restore_schedules error: {e}")
+        
