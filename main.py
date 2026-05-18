@@ -7,6 +7,7 @@ from aiohttp import web
 from pyrogram import idle
 from bot import Bot
 from plugins.regix import restore_live_watchers
+from plugins.connections import restore_schedules
 
 # Calculate uptime
 START_TIME = time.time()
@@ -85,7 +86,7 @@ async def web_server():
     app.add_routes([web.get('/', handle)])
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get('PORT', 7860))
+    port = int(os.environ.get('PORT', 8080))
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
     logging.info(f"Web server started on port {port}")
@@ -94,7 +95,7 @@ async def ping_server():
     while True:
         await asyncio.sleep(300) # Ping every 5 minutes
         try:
-            port = int(os.environ.get('PORT', 7860))
+            port = int(os.environ.get('PORT', 8080))
             url = f'http://127.0.0.1:{port}'
             async with aiohttp.ClientSession() as session:
                 async with session.get(url) as resp:
@@ -109,6 +110,9 @@ async def main():
     # Restore live watchers from DB (auto-restart after reboot)
     await restore_live_watchers(bot)
 
+    # Restore scheduled forwards from DB
+    await restore_schedules(bot)
+
     # Start web server
     await web_server()
 
@@ -120,4 +124,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
+    
