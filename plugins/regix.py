@@ -436,33 +436,42 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
         pass
 
 
-async def _start_live_watcher(bot, user_id, from_id, to_id, notify=True):
+async def _start_live_watcher(bot, user_id, from_id, to_id, conn_name=None, notify=True):
     """Helper to start a watcher task and register it."""
     key = (from_id, to_id)
     if key in temp.LIVE_WATCHERS:
         return False, "already_running"
-    _bot_data = await db.get_bot(user_id)
+
+    if conn_name:
+        conn = await db.get_connection(user_id, conn_name)
+        if not conn:
+            return False, f"no_conn:{conn_name}"
+        _bot_data = conn["bot_data"]
+        _bot_data["user_id"] = user_id
+    else:
+        _bot_data = await db.get_bot(user_id)
     if not _bot_data:
         return False, "no_bot"
     try:
         client = await start_clone_bot(CLIENT.client(_bot_data))
     except Exception as e:
         return False, str(e)
-    temp.LIVE_WATCHERS[key] = {"client": client, "user_id": user_id}
-    await db.save_live_watcher(user_id, from_id, to_id)
+    temp.LIVE_WATCHERS[key] = {"client": client, "user_id": user_id, "conn_name": conn_name or "default"}
+    await db.save_live_watcher(user_id, from_id, to_id, conn_name=conn_name)
     asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot, auto_restart=True))
     return True, "ok"
 
 
 @Client.on_message(filters.private & filters.command("live"))
 async def live_forward_setup(bot, message):
-    """Start a live forward watcher: /live <from_chat_id> <to_chat_id>"""
+    """Start a live forward watcher: /live <from_chat_id> <to_chat_id> [conn_name]"""
     user_id = message.from_user.id
     args = message.text.split()
-    if len(args) != 3:
+    if len(args) < 3:
         return await message.reply(
-            "<b>Usage:</b> <code>/live from_chat_id to_chat_id</code>\n"
-            "Example: <code>/live -1001234567890 -1009876543210</code>"
+            "<b>Usage:</b> <code>/live from_chat_id to_chat_id [conn_name]</code>\n"
+            "Example: <code>/live -1001234567890 -1009876543210</code>\n"
+            "With named conn: <code>/live -1001234567890 -1009876543210 myconn</code>"
         )
     try:
         from_id = int(args[1])
@@ -470,143 +479,27 @@ async def live_forward_setup(bot, message):
     except ValueError:
         return await message.reply("Invalid chat IDs. Use numeric IDs.")
 
-    ok, reason = await _start_live_watcher(bot, user_id, from_id, to_id)
+    conn_name = args[3].strip().lower() if len(args) >= 4 else None
+
+    # If no conn specified, check for saved live connections to pick from
+    if not conn_name:
+        from plugins.connections import get_conn_for
+        live_conns = await get_conn_for(user_id, "live")
+        if live_conns:
+            buttons = [[InlineKeyboardButton(
+                f"@{c['bot_data'].get('username','?')} ({c['name']})",
+                callback_data=f"live_conn#{from_id}#{to_id}#{c['name']}#{user_id}"
+            )] for c in live_conns]
+            buttons.append([InlineKeyboardButton(
+                "🔄 Use Active Connection",
+                callback_data=f"live_conn#{from_id}#{to_id}#default#{user_id}"
+            )])
+            return await message.reply(
+                "<b>Select connection for live forward:</b>",
+                reply_markup=InlineKeyboardMarkup(buttons)
+            )
+
+    ok, reason = await _start_live_watcher(bot, user_id, from_id, to_id, conn_name=conn_name)
     if not ok:
         if reason == "already_running":
-            return await message.reply("Live watcher already running for this pair.")
-        elif reason == "no_bot":
-            return await message.reply("No bot added. Use /settings first.")
-        else:
-            return await message.reply(f"Failed to start: <code>{reason}</code>")
-
-    await message.reply(
-        f"✅ <b>Live forward started</b>\n"
-        f"From: <code>{from_id}</code>\n"
-        f"To: <code>{to_id}</code>\n\n"
-        f"No forward tag. Auto-restarts on crash.\n"
-        f"Use /stoplive to manage."
-    )
-
-
-@Client.on_message(filters.private & filters.command("stoplive"))
-async def stop_live(bot, message):
-    """Stop a live watcher: /stoplive OR /stoplive <from_id> <to_id>"""
-    user_id = message.from_user.id
-    args = message.text.split()
-
-    if len(args) == 1:
-        # Show all watchers with stop buttons
-        user_watchers = [(k, v) for k, v in temp.LIVE_WATCHERS.items() if v.get("user_id") == user_id]
-        if not user_watchers:
-            return await message.reply("No live watchers running.")
-        buttons = []
-        text = "<b>Active Live Watchers:</b>\n\n"
-        for i, ((fid, tid), _) in enumerate(user_watchers, 1):
-            text += f"{i}. <code>{fid}</code> → <code>{tid}</code>\n"
-            buttons.append([InlineKeyboardButton(
-                f"🔴 Stop {i}", callback_data=f"stoplive#{fid}#{tid}#{user_id}"
-            )])
-        buttons.append([InlineKeyboardButton("🔴 Stop All", callback_data=f"stoplive_all#{user_id}")])
-        return await message.reply(text, reply_markup=InlineKeyboardMarkup(buttons))
-
-    if len(args) != 3:
-        return await message.reply("Usage: /stoplive <from_chat_id> <to_chat_id>")
-    try:
-        key = (int(args[1]), int(args[2]))
-    except ValueError:
-        return await message.reply("Invalid chat IDs.")
-    if key not in temp.LIVE_WATCHERS:
-        return await message.reply("No live watcher found for that pair.")
-    temp.LIVE_WATCHERS.pop(key, None)
-    await db.remove_live_watcher(user_id, key[0], key[1])
-    await message.reply("✅ Live watcher stopped.")
-
-
-@Client.on_callback_query(filters.regex(r'^stoplive#'))
-async def stoplive_btn(bot, query):
-    _, from_id, to_id, uid = query.data.split("#")
-    if int(uid) != query.from_user.id:
-        return await query.answer("Not your watcher.", show_alert=True)
-    key = (int(from_id), int(to_id))
-    temp.LIVE_WATCHERS.pop(key, None)
-    await db.remove_live_watcher(int(uid), int(from_id), int(to_id))
-    await query.answer("Stopped.", show_alert=True)
-    await query.message.edit(f"🔴 Stopped: <code>{from_id}</code> → <code>{to_id}</code>")
-
-
-@Client.on_callback_query(filters.regex(r'^stoplive_all#'))
-async def stoplive_all_btn(bot, query):
-    _, uid = query.data.split("#")
-    if int(uid) != query.from_user.id:
-        return await query.answer("Not your watchers.", show_alert=True)
-    user_id = int(uid)
-    stopped = 0
-    for key in list(temp.LIVE_WATCHERS.keys()):
-        if temp.LIVE_WATCHERS[key].get("user_id") == user_id:
-            temp.LIVE_WATCHERS.pop(key, None)
-            await db.remove_live_watcher(user_id, key[0], key[1])
-            stopped += 1
-    await query.answer(f"Stopped {stopped} watcher(s).", show_alert=True)
-    await query.message.edit(f"🔴 All {stopped} live watcher(s) stopped.")
-
-
-@Client.on_message(filters.private & filters.command("status"))
-async def forward_status(bot, message):
-    """Show all active batch forwards and live watchers."""
-    user_id = message.from_user.id
-
-    # Batch forwards
-    active_batches = [fid for fid in temp.lock.get(user_id, []) if not temp.CANCEL.get(fid)]
-    # Live watchers
-    live = [(k, v) for k, v in temp.LIVE_WATCHERS.items() if v.get("user_id") == user_id]
-
-    if not active_batches and not live:
-        return await message.reply("No active forwards or live watchers.")
-
-    text = "<b>📊 Forward Status</b>\n\n"
-
-    if active_batches:
-        text += f"<b>Batch Forwards:</b> {len(active_batches)} running\n"
-        for fid in active_batches:
-            sts = STS(fid)
-            if sts.verify():
-                i = sts.get(full=True)
-                pct = int(i.fetched * 100 / i.total) if i.total else 0
-                text += f"  • <code>{fid}</code> — {pct}% ({i.fetched}/{i.total})\n"
-        text += "\n"
-
-    if live:
-        text += f"<b>Live Watchers:</b> {len(live)} active\n"
-        for (fid, tid), _ in live:
-            text += f"  • <code>{fid}</code> → <code>{tid}</code>\n"
-
-    await message.reply(text)
-
-
-async def restore_live_watchers(bot):
-    """Called on bot startup — restores live watchers saved in DB."""
-    try:
-        watchers = await db.get_all_live_watchers()
-        count = 0
-        async for w in watchers:
-            user_id = w["user_id"]
-            from_id = w["from_id"]
-            to_id = w["to_id"]
-            key = (from_id, to_id)
-            if key in temp.LIVE_WATCHERS:
-                continue
-            _bot_data = await db.get_bot(user_id)
-            if not _bot_data:
-                continue
-            try:
-                client = await start_clone_bot(CLIENT.client(_bot_data))
-                temp.LIVE_WATCHERS[key] = {"client": client, "user_id": user_id}
-                asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot, auto_restart=True))
-                count += 1
-            except Exception as e:
-                logger.error(f"[AutoRestart] Failed to restore watcher {from_id}→{to_id}: {e}")
-        if count:
-            logger.info(f"[AutoRestart] Restored {count} live watcher(s) from DB.")
-    except Exception as e:
-        logger.error(f"[AutoRestart] restore_live_watchers error: {e}")
-
+     
