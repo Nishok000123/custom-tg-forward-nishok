@@ -172,10 +172,10 @@ class Database:
        return self.nfy.find({})
      
     # ── Named Connections ──────────────────────────────────────────────────────
-    async def save_connection(self, user_id: int, name: str, bot_data: dict):
+    async def save_connection(self, user_id: int, name: str, bot_data: dict, conn_type: str = "all"):
         await self.conn.update_one(
             {"user_id": user_id, "name": name},
-            {"$set": {"user_id": user_id, "name": name, "bot_data": bot_data}},
+            {"$set": {"user_id": user_id, "name": name, "bot_data": bot_data, "conn_type": conn_type}},
             upsert=True
         )
 
@@ -203,9 +203,9 @@ class Database:
     async def delete_schedule(self, sched_id: str):
         await self.sched.delete_many({"sched_id": sched_id})
 
-    async def save_live_watcher(self, user_id: int, from_id: int, to_id: int):
+    async def save_live_watcher(self, user_id: int, from_id: int, to_id: int, conn_name: str = None):
         key = {"user_id": user_id, "from_id": from_id, "to_id": to_id}
-        await self.live.update_one(key, {"$set": key}, upsert=True)
+        await self.live.update_one(key, {"$set": {**key, "conn_name": conn_name}}, upsert=True)
 
     async def remove_live_watcher(self, user_id: int, from_id: int, to_id: int):
         await self.live.delete_many({"user_id": user_id, "from_id": from_id, "to_id": to_id})
