@@ -22,31 +22,53 @@ SCHEDULE_TASKS = {}
 
 @Client.on_message(filters.private & filters.command("addconn"))
 async def add_connection(bot, message: Message):
-    """Save current bot/session under a name: /addconn <name>"""
+    """Save current bot/session under a name with a type tag."""
     user_id = message.from_user.id
-    args = message.text.split(maxsplit=1)
+    args = message.text.split()
     if len(args) < 2:
         return await message.reply(
-            "<b>Usage:</b> <code>/addconn name</code>\n"
-            "Example: <code>/addconn main</code>\n\n"
-            "Saves your currently configured bot/session under that name."
+            "<b>Usage:</b> <code>/addconn name type</code>\n\n"
+            "Types:\n"
+            "• <code>live</code> — for live forwarding\n"
+            "• <code>schedule</code> — for scheduled forwarding\n"
+            "• <code>batch</code> — for batch forwarding\n"
+            "• <code>all</code> — usable for any type\n\n"
+            "Example: <code>/addconn main live</code>"
         )
     name = args[1].strip().lower().replace(" ", "_")
     if len(name) > 20:
         return await message.reply("Name too long. Max 20 characters.")
 
-    bot_data = await db.get_bot(user_id)
-    if not bot_data:
+    conn_type = args[2].strip().lower() if len(args) >= 3 else "all"
+    if conn_type not in ("live", "schedule", "batch", "all"):
         return await message.reply(
-            "No bot/session configured yet.\n"
-            "Use /settings to add one first."
+            "Invalid type. Use: <code>live</code>, <code>schedule</code>, <code>batch</code>, or <code>all</code>"
         )
 
-    await db.save_connection(user_id, name, bot_data)
+    bot_data = await db.get_bot(user_id)
+    if not bot_data:
+        return await message.reply("No bot/session configured yet.\nUse /settings to add one first.")
+
+    await db.save_connection(user_id, name, bot_data, conn_type=conn_type)
+    kind = "🤖 Bot" if bot_data.get("is_bot") else "👤 Userbot"
     await message.reply(
-        f"✅ <b>Connection saved as:</b> <code>{name}</code>\n\n"
-        f"Use /useconn {name} to activate it anytime."
+        f"✅ <b>Connection saved</b>\n\n"
+        f"Name: <code>{name}</code>\n"
+        f"Type: <code>{conn_type}</code>\n"
+        f"{kind}: @{bot_data.get('username', 'unknown')}\n\n"
+        f"Use /listconn to manage."
     )
+
+
+async def get_conn_for(user_id: int, conn_type: str):
+    """Return list of saved connections matching a type (or 'all')."""
+    conns = await db.get_all_connections(user_id)
+    result = []
+    async for c in conns:
+        t = c.get("conn_type", "all")
+        if t in (conn_type, "all"):
+            result.append(c)
+    return result
 
 
 @Client.on_message(filters.private & filters.command("listconn"))
@@ -69,8 +91,9 @@ async def list_connections(bot, message: Message):
         bd = c.get("bot_data", {})
         is_bot = bd.get("is_bot", False)
         uname = bd.get("username", "unknown")
+        conn_type = c.get("conn_type", "all")
         kind = "🤖 Bot" if is_bot else "👤 Userbot"
-        text += f"• <code>{name}</code> — {kind} (@{uname})\n"
+        text += f"• <code>{name}</code> — {kind} (@{uname}) | type: <code>{conn_type}</code>\n"
         buttons.append([
             InlineKeyboardButton(f"✅ Use {name}", callback_data=f"useconn#{name}#{user_id}"),
             InlineKeyboardButton(f"🗑 Delete", callback_data=f"delconn#{name}#{user_id}")
