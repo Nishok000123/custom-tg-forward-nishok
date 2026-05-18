@@ -18,6 +18,8 @@ class Database:
         self.nfy = self.db.notify
         self.chl = self.db.channels 
         self.live = self.db.live_watchers
+        self.conn = self.db.connections
+        self.sched = self.db.schedules
         
     def new_user(self, id, name):
         return dict(
@@ -169,6 +171,38 @@ class Database:
     async def get_all_frwd(self):
        return self.nfy.find({})
      
+    # ── Named Connections ──────────────────────────────────────────────────────
+    async def save_connection(self, user_id: int, name: str, bot_data: dict):
+        await self.conn.update_one(
+            {"user_id": user_id, "name": name},
+            {"$set": {"user_id": user_id, "name": name, "bot_data": bot_data}},
+            upsert=True
+        )
+
+    async def get_connection(self, user_id: int, name: str):
+        return await self.conn.find_one({"user_id": user_id, "name": name})
+
+    async def get_all_connections(self, user_id: int):
+        return self.conn.find({"user_id": user_id})
+
+    async def delete_connection(self, user_id: int, name: str):
+        await self.conn.delete_many({"user_id": user_id, "name": name})
+
+    # ── Schedules ──────────────────────────────────────────────────────────────
+    async def save_schedule(self, user_id: int, sched_id: str, data: dict):
+        await self.sched.update_one(
+            {"user_id": user_id, "sched_id": sched_id},
+            {"$set": {**data, "user_id": user_id, "sched_id": sched_id}},
+            upsert=True
+        )
+
+    async def get_all_schedules(self, user_id: int = None):
+        query = {"user_id": user_id} if user_id else {}
+        return self.sched.find(query)
+
+    async def delete_schedule(self, sched_id: str):
+        await self.sched.delete_many({"sched_id": sched_id})
+
     async def save_live_watcher(self, user_id: int, from_id: int, to_id: int):
         key = {"user_id": user_id, "from_id": from_id, "to_id": to_id}
         await self.live.update_one(key, {"$set": key}, upsert=True)
@@ -180,4 +214,3 @@ class Database:
         return self.live.find({})
 
 db = Database(Config.DATABASE_URI, Config.DATABASE_NAME)
-
