@@ -123,39 +123,20 @@ async def pub_(bot, message):
         await stop(client, user, frwd_id)
             
 async def copy(bot, msg, m, sts):
-   try:                                  
-     if msg.get("media") and msg.get("caption"):
-        try:
-           await bot.send_cached_media(
-                 chat_id=sts.get('TO'),
-                 file_id=msg.get("media"),
-                 caption=msg.get("caption"),
-                 reply_markup=msg.get('button'),
-                 protect_content=msg.get("protect"))
-        except Exception:
-           # Fallback for restricted channels — send_cached_media fails, use copy_message
-           await bot.copy_message(
-                 chat_id=sts.get('TO'),
-                 from_chat_id=sts.get('FROM'),
-                 message_id=msg.get("msg_id"),
-                 caption=msg.get("caption"),
-                 reply_markup=msg.get('button'),
-                 protect_content=msg.get("protect"))
-     else:
-        await bot.copy_message(
-              chat_id=sts.get('TO'),
-              from_chat_id=sts.get('FROM'),    
-              caption=msg.get("caption"),
-              message_id=msg.get("msg_id"),
-              reply_markup=msg.get('button'),
-              protect_content=msg.get("protect"))
+   try:
+     await bot.copy_message(
+           chat_id=sts.get('TO'),
+           from_chat_id=sts.get('FROM'),
+           message_id=msg.get("msg_id"),
+           caption=msg.get("caption"),
+           reply_markup=msg.get('button'),
+           protect_content=msg.get("protect"))
    except FloodWait as e:
      await edit(m, 'Progressing', e.value, sts)
      await asyncio.sleep(e.value)
      await edit(m, 'Progressing', 10, sts)
      await copy(bot, msg, m, sts)
    except Exception as e:
-     # Improved error logging to debug "Not Forwarding" issues
      print(f"Failed to copy message {msg.get('msg_id')}: {e}")
      sts.add('deleted')
         
