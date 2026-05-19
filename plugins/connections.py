@@ -7,7 +7,10 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pyrogram.errors import FloodWait
 from database import db
 from config import temp
-from .test import CLIENT, start_clone_bot
+from .test import CLIENT as _CLIENT_CLASS, start_clone_bot
+from pyrogram.errors import FloodWait
+
+CLIENT = _CLIENT_CLASS()
 
 logger = logging.getLogger(__name__)
 
@@ -319,86 +322,106 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
     to_id = data["to_id"]
     interval = data["interval_seconds"]
 
-    while sched_id in SCHEDULE_TASKS:
-        bot_data = await db.get_bot(user_id)
-        if not bot_data:
-            logger.error(f"[Schedule {sched_id}] No bot found for user {user_id}")
-            break
+    # Start client once and reuse across all cycles
+    bot_data = await db.get_bot(user_id)
+    if not bot_data:
+        logger.error(f"[Schedule {sched_id}] No bot found for user {user_id}")
+        SCHEDULE_TASKS.pop(sched_id, None)
+        return
 
-        try:
-            client = await start_clone_bot(CLIENT.client(bot_data))
-        except Exception as e:
-            logger.error(f"[Schedule {sched_id}] Client start error: {e}")
-            await asyncio.sleep(60)
-            continue
+    # Prefer userbot over bot token for restricted channel access
+    if bot_data.get("is_bot"):
+        await bot.send_message(
+            user_id,
+            f"⚠️ <b>Schedule</b> [<code>{sched_id}</code>]\n"
+            f"Active connection is a bot token — cannot read restricted channels.\n"
+            f"Add a userbot session via /settings or /addconn and use /useconn."
+        )
 
-        forwarded = 0
-        failed = 0
-        try:
-            # Always reload from DB to get latest last_forwarded_id
-            fresh = await db.sched.find_one({"sched_id": sched_id})
-            if fresh:
-                data = fresh
+    try:
+        client = await start_clone_bot(CLIENT.client(bot_data))
+    except Exception as e:
+        logger.error(f"[Schedule {sched_id}] Client start error: {e}")
+        await bot.send_message(user_id, f"❌ Schedule [<code>{sched_id}</code>] failed to start client: <code>{e}</code>")
+        SCHEDULE_TASKS.pop(sched_id, None)
+        return
 
-            resume_from = data.get("last_forwarded_id", data.get("from_msg", 1) - 1) + 1
+    try:
+        while sched_id in SCHEDULE_TASKS:
+            forwarded = 0
+            failed = 0
+            try:
+                # Reload from DB to get latest last_forwarded_id
+                fresh = await db.sched.find_one({"sched_id": sched_id})
+                if fresh:
+                    data = fresh
 
-            # Get latest message ID in source chat
-            latest_id = resume_from
-            async for msg in client.get_chat_history(from_id, limit=1):
-                latest_id = msg.id
+                resume_from = data.get("last_forwarded_id", data.get("from_msg", 1) - 1) + 1
 
-            if resume_from > latest_id:
-                # Nothing new yet
-                await bot.send_message(
-                    user_id,
-                    f"📅 <b>Schedule</b> [<code>{sched_id}</code>] — No new messages. Next check in <b>{data['interval_label']}</b>"
-                )
-            else:
-                for msg_id in range(resume_from, latest_id + 1):
-                    if sched_id not in SCHEDULE_TASKS:
-                        break
-                    try:
-                        await client.copy_message(
-                            chat_id=to_id,
-                            from_chat_id=from_id,
-                            message_id=msg_id
-                        )
-                        forwarded += 1
-                        # Save progress after every message
-                        await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
-                        await asyncio.sleep(0.5)
-                    except FloodWait as e:
-                        await bot.send_message(
-                            user_id,
-                            f"⚠️ <b>Schedule FloodWait</b> [<code>{sched_id}</code>]\n"
-                            f"Sleeping {e.value}s. Progress saved at msg {msg_id}."
-                        )
-                        await asyncio.sleep(e.value)
+                # Get latest message ID in source chat
+                latest_id = resume_from - 1
+                async for msg in client.get_chat_history(from_id, limit=1):
+                    latest_id = msg.id
+
+                if resume_from > latest_id:
+                    await bot.send_message(
+                        user_id,
+                        f"📅 <b>Schedule</b> [<code>{sched_id}</code>] — No new messages. Next check in <b>{data['interval_label']}</b>"
+                    )
+                else:
+                    for msg_id in range(resume_from, latest_id + 1):
+                        if sched_id not in SCHEDULE_TASKS:
+                            break
                         try:
-                            await client.copy_message(chat_id=to_id, from_chat_id=from_id, message_id=msg_id)
+                            await client.copy_message(
+                                chat_id=to_id,
+                                from_chat_id=from_id,
+                                message_id=msg_id
+                            )
                             forwarded += 1
                             await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
-                        except Exception:
+                            await asyncio.sleep(0.5)
+                        except FloodWait as e:
+                            await bot.send_message(
+                                user_id,
+                                f"⚠️ <b>Schedule FloodWait</b> [<code>{sched_id}</code>]\n"
+                                f"Sleeping {e.value}s. Progress saved at msg {msg_id}."
+                            )
+                            await asyncio.sleep(e.value)
+                            try:
+                                await client.copy_message(chat_id=to_id, from_chat_id=from_id, message_id=msg_id)
+                                forwarded += 1
+                                await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
+                            except Exception as retry_e:
+                                logger.error(f"[Schedule {sched_id}] Retry failed msg {msg_id}: {retry_e}")
+                                failed += 1
+                        except Exception as e:
+                            logger.error(f"[Schedule {sched_id}] msg {msg_id} error: {e}")
                             failed += 1
-                    except Exception:
-                        failed += 1
 
-                await bot.send_message(
-                    user_id,
-                    f"✅ <b>Schedule Run Complete</b> [<code>{sched_id}</code>]\n"
-                    f"Forwarded: {forwarded} | Failed: {failed}\n"
-                    f"Last msg ID: {latest_id}\n"
-                    f"Next run in: <b>{data['interval_label']}</b>"
-                )
-        except Exception as e:
-            logger.error(f"[Schedule {sched_id}] Run error: {e}")
-        finally:
-            try:
-                await client.stop()
-            except Exception:
-                pass
+                    await bot.send_message(
+                        user_id,
+                        f"✅ <b>Schedule Run Complete</b> [<code>{sched_id}</code>]\n"
+                        f"Forwarded: {forwarded} | Failed: {failed}\n"
+                        f"Last msg ID: <code>{latest_id}</code>\n"
+                        f"Next run in: <b>{data['interval_label']}</b>"
+                    )
 
-        await asyncio.sleep(interval)
+            except FloodWait as e:
+                await asyncio.sleep(e.value)
+            except Exception as e:
+                logger.error(f"[Schedule {sched_id}] Run error: {e}")
+                await bot.send_message(user_id, f"⚠️ Schedule [<code>{sched_id}</code>] error: <code>{e}</code>")
+
+            # Wait for next interval
+            await asyncio.sleep(interval)
+
+    finally:
+        try:
+            await client.stop()
+        except Exception:
+            pass
+        SCHEDULE_TASKS.pop(sched_id, None)
 
 
 @Client.on_message(filters.private & filters.command("listschedule"))
@@ -479,4 +502,3 @@ async def restore_schedules(bot):
             logger.info(f"[AutoRestart] Restored {count} schedule(s) from DB.")
     except Exception as e:
         logger.error(f"[AutoRestart] restore_schedules error: {e}")
-        
