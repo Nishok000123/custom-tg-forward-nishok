@@ -195,7 +195,7 @@ async def schedule_cmd(bot, message: Message):
     PENDING_SCHEDULE[user_id] = {"step": "from_id"}
     await message.reply(
         "<b>📅 Schedule Forward Setup</b>\n\n"
-        "<b>Step 1/4:</b> Send the <b>source chat ID</b>\n"
+        "<b>Step 1/3:</b> Send the <b>source chat ID</b>\n"
         "Example: <code>-1001234567890</code>"
     )
 
@@ -224,7 +224,7 @@ async def schedule_flow(bot, message: Message):
             return await message.reply("Invalid chat ID. Send a numeric ID like <code>-1001234567890</code>")
         state["step"] = "to_id"
         return await message.reply(
-            "<b>Step 2/4:</b> Send the <b>target chat ID</b>\n"
+            "<b>Step 2/3:</b> Send the <b>target chat ID</b>\n"
             "Example: <code>-1009876543210</code>"
         )
 
@@ -236,14 +236,14 @@ async def schedule_flow(bot, message: Message):
             return await message.reply("Invalid chat ID.")
         state["step"] = "interval"
         return await message.reply(
-            "<b>Step 3/4:</b> How often should it forward?\n\n"
+            "<b>Step 3/3:</b> How often should it forward?\n\n"
             "Send interval like:\n"
             "• <code>30m</code> — every 30 minutes\n"
             "• <code>6h</code> — every 6 hours\n"
             "• <code>1d</code> — every 1 day"
         )
 
-    # Step 3: interval
+    # Step 3: interval — then ask start message ID
     if step == "interval":
         seconds = _parse_interval(text)
         if not seconds:
@@ -252,28 +252,19 @@ async def schedule_flow(bot, message: Message):
             )
         state["interval_seconds"] = seconds
         state["interval_label"] = text
-        state["step"] = "msg_range"
+        state["step"] = "start_id"
         return await message.reply(
-            "<b>Step 4/4:</b> Send message range to forward\n\n"
-            "Format: <code>start_id end_id</code>\n"
-            "Example: <code>1 500</code>\n\n"
-            "Or send <code>all</code> to forward all messages from that chat."
+            "<b>Start message ID:</b> Send the message ID to start forwarding from.\n\n"
+            "Example: <code>1</code>\n\n"
+            "It will automatically continue from where it left off each session."
         )
 
-    # Step 4: message range
-    if step == "msg_range":
-        if text.lower() == "all":
-            state["from_msg"] = 1
-            state["to_msg"] = 0  # 0 = all
-        else:
-            parts = text.split()
-            if len(parts) != 2:
-                return await message.reply("Send two numbers: <code>start_id end_id</code> or <code>all</code>")
-            try:
-                state["from_msg"] = int(parts[0])
-                state["to_msg"] = int(parts[1])
-            except ValueError:
-                return await message.reply("Invalid message IDs.")
+    # Step 4: start message ID
+    if step == "start_id":
+        try:
+            start_id = int(text)
+        except ValueError:
+            return await message.reply("Invalid message ID. Send a number like <code>1</code>")
 
         # Create schedule
         sched_id = str(uuid.uuid4())[:8]
@@ -282,8 +273,8 @@ async def schedule_flow(bot, message: Message):
             "to_id": state["to_id"],
             "interval_seconds": state["interval_seconds"],
             "interval_label": state["interval_label"],
-            "from_msg": state["from_msg"],
-            "to_msg": state["to_msg"],
+            "from_msg": start_id,
+            "last_forwarded_id": start_id - 1,  # will resume from start_id
             "created_at": datetime.now(timezone.utc).isoformat()
         }
         await db.save_schedule(user_id, sched_id, sched_data)
@@ -295,14 +286,14 @@ async def schedule_flow(bot, message: Message):
         )
         SCHEDULE_TASKS[sched_id] = task
 
-        range_str = "all messages" if state["to_msg"] == 0 else f"msgs {state['from_msg']}–{state['to_msg']}"
         await message.reply(
             f"✅ <b>Schedule created!</b>\n\n"
             f"ID: <code>{sched_id}</code>\n"
             f"From: <code>{state['from_id']}</code>\n"
             f"To: <code>{state['to_id']}</code>\n"
-            f"Interval: every <b>{state['interval_label']}</b>\n"
-            f"Range: {range_str}\n\n"
+            f"Start msg ID: <code>{start_id}</code>\n"
+            f"Interval: every <b>{state['interval_label']}</b>\n\n"
+            f"Continues from last forwarded message each run.\n"
             f"Use /listschedule to manage."
         )
 
@@ -323,12 +314,10 @@ def _parse_interval(text: str) -> int:
 
 
 async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
-    """Run a scheduled forward repeatedly at the given interval, resuming from last position."""
+    """Run a scheduled forward, always continuing from last forwarded message."""
     from_id = data["from_id"]
     to_id = data["to_id"]
     interval = data["interval_seconds"]
-    from_msg = data.get("from_msg", 1)
-    to_msg = data.get("to_msg", 0)
 
     while sched_id in SCHEDULE_TASKS:
         bot_data = await db.get_bot(user_id)
@@ -346,59 +335,61 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
         forwarded = 0
         failed = 0
         try:
-            # Reload data fresh from DB to get latest last_forwarded_id
+            # Always reload from DB to get latest last_forwarded_id
             fresh = await db.sched.find_one({"sched_id": sched_id})
             if fresh:
                 data = fresh
 
-            # Resume from where we left off
-            resume_from = data.get("last_forwarded_id", from_msg - 1) + 1
+            resume_from = data.get("last_forwarded_id", data.get("from_msg", 1) - 1) + 1
 
-            if to_msg == 0:
-                async for msg in client.get_chat_history(from_id, limit=1):
-                    to_msg = msg.id
+            # Get latest message ID in source chat
+            latest_id = resume_from
+            async for msg in client.get_chat_history(from_id, limit=1):
+                latest_id = msg.id
 
-            if resume_from > to_msg:
-                # Completed full range — reset for next cycle
-                resume_from = from_msg
-                await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": from_msg - 1})
-
-            for msg_id in range(resume_from, to_msg + 1):
-                if sched_id not in SCHEDULE_TASKS:
-                    break
-                try:
-                    await client.copy_message(
-                        chat_id=to_id,
-                        from_chat_id=from_id,
-                        message_id=msg_id
-                    )
-                    forwarded += 1
-                    # Save progress after every message
-                    await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
-                    await asyncio.sleep(0.5)
-                except FloodWait as e:
-                    await bot.send_message(
-                        user_id,
-                        f"⚠️ <b>Schedule FloodWait</b> [<code>{sched_id}</code>]\n"
-                        f"Sleeping {e.value}s. Progress saved — will resume from msg {msg_id}."
-                    )
-                    await asyncio.sleep(e.value)
-                    # Retry same message
+            if resume_from > latest_id:
+                # Nothing new yet
+                await bot.send_message(
+                    user_id,
+                    f"📅 <b>Schedule</b> [<code>{sched_id}</code>] — No new messages. Next check in <b>{data['interval_label']}</b>"
+                )
+            else:
+                for msg_id in range(resume_from, latest_id + 1):
+                    if sched_id not in SCHEDULE_TASKS:
+                        break
                     try:
-                        await client.copy_message(chat_id=to_id, from_chat_id=from_id, message_id=msg_id)
+                        await client.copy_message(
+                            chat_id=to_id,
+                            from_chat_id=from_id,
+                            message_id=msg_id
+                        )
                         forwarded += 1
+                        # Save progress after every message
                         await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
+                        await asyncio.sleep(0.5)
+                    except FloodWait as e:
+                        await bot.send_message(
+                            user_id,
+                            f"⚠️ <b>Schedule FloodWait</b> [<code>{sched_id}</code>]\n"
+                            f"Sleeping {e.value}s. Progress saved at msg {msg_id}."
+                        )
+                        await asyncio.sleep(e.value)
+                        try:
+                            await client.copy_message(chat_id=to_id, from_chat_id=from_id, message_id=msg_id)
+                            forwarded += 1
+                            await db.save_schedule(user_id, sched_id, {**data, "last_forwarded_id": msg_id})
+                        except Exception:
+                            failed += 1
                     except Exception:
                         failed += 1
-                except Exception:
-                    failed += 1
 
-            await bot.send_message(
-                user_id,
-                f"✅ <b>Schedule Run Complete</b> [<code>{sched_id}</code>]\n"
-                f"Forwarded: {forwarded} | Failed: {failed}\n"
-                f"Next run in: <b>{data['interval_label']}</b>"
-            )
+                await bot.send_message(
+                    user_id,
+                    f"✅ <b>Schedule Run Complete</b> [<code>{sched_id}</code>]\n"
+                    f"Forwarded: {forwarded} | Failed: {failed}\n"
+                    f"Last msg ID: {latest_id}\n"
+                    f"Next run in: <b>{data['interval_label']}</b>"
+                )
         except Exception as e:
             logger.error(f"[Schedule {sched_id}] Run error: {e}")
         finally:
@@ -428,11 +419,11 @@ async def list_schedules(bot, message: Message):
     for s in sched_list:
         sid = s["sched_id"]
         running = "🟢" if sid in SCHEDULE_TASKS else "🔴"
-        range_str = "all" if s.get("to_msg") == 0 else f"{s.get('from_msg')}–{s.get('to_msg')}"
+        last = s.get("last_forwarded_id", s.get("from_msg", 1) - 1)
         text += (
             f"{running} <code>{sid}</code>\n"
             f"  {s['from_id']} → {s['to_id']}\n"
-            f"  Every {s['interval_label']} | Range: {range_str}\n\n"
+            f"  Every {s['interval_label']} | Last msg: <code>{last}</code>\n\n"
         )
         buttons.append([InlineKeyboardButton(
             f"❌ Cancel {sid}", callback_data=f"cancelsched#{sid}#{user_id}"
