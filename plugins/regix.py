@@ -125,12 +125,22 @@ async def pub_(bot, message):
 async def copy(bot, msg, m, sts):
    try:                                  
      if msg.get("media") and msg.get("caption"):
-        await bot.send_cached_media(
-              chat_id=sts.get('TO'),
-              file_id=msg.get("media"),
-              caption=msg.get("caption"),
-              reply_markup=msg.get('button'),
-              protect_content=msg.get("protect"))
+        try:
+           await bot.send_cached_media(
+                 chat_id=sts.get('TO'),
+                 file_id=msg.get("media"),
+                 caption=msg.get("caption"),
+                 reply_markup=msg.get('button'),
+                 protect_content=msg.get("protect"))
+        except Exception:
+           # Fallback for restricted channels — send_cached_media fails, use copy_message
+           await bot.copy_message(
+                 chat_id=sts.get('TO'),
+                 from_chat_id=sts.get('FROM'),
+                 message_id=msg.get("msg_id"),
+                 caption=msg.get("caption"),
+                 reply_markup=msg.get('button'),
+                 protect_content=msg.get("protect"))
      else:
         await bot.copy_message(
               chat_id=sts.get('TO'),
@@ -668,4 +678,3 @@ async def restore_live_watchers(bot):
             logger.info(f"[AutoRestart] Restored {count} live watcher(s) from DB.")
     except Exception as e:
         logger.error(f"[AutoRestart] restore_live_watchers error: {e}")
-
