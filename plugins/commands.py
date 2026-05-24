@@ -45,7 +45,15 @@ async def restart(client, message):
     
 #==================Callback Functions==================#
 
-@Client.on_callback_query(filters.regex(r'^help'))
+@Client.on_message(filters.private & filters.command(['cancel']))
+async def cancel_forward(client, message):
+    user_id = message.from_user.id
+    active = temp.lock.get(user_id, [])
+    if not active:
+        return await message.reply("No active batch forwards running.")
+    for fid in list(active):
+        temp.CANCEL[fid] = True
+    await message.reply(f"❌ Cancelling {len(active)} forward job(s)...")
 async def helpcb(bot, query):
     await query.message.edit_text(
         text=Translation.HELP_TXT,
