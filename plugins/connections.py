@@ -396,6 +396,25 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                                 logger.error(f"[Schedule {sched_id}] Retry failed msg {msg_id}: {retry_e}")
                                 failed += 1
                         except Exception as e:
+                            err_str = str(e).lower()
+                            fatal_keywords = [
+                                "copyright", "banned", "blocked", "channel_private",
+                                "chat_write_forbidden", "user_banned_in_channel",
+                                "chat_admin_required", "forbidden", "not accessible",
+                                "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                            ]
+                            if any(k in err_str for k in fatal_keywords):
+                                logger.error(f"[Schedule {sched_id}] Fatal error: {e}")
+                                await bot.send_message(
+                                    user_id,
+                                    f"🚫 <b>Schedule Stopped</b> [<code>{sched_id}</code>]\n\n"
+                                    f"From: <code>{from_id}</code> → <code>{to_id}</code>\n\n"
+                                    f"<b>Reason:</b> <code>{e}</code>\n\n"
+                                    f"Channel may be blocked, copyright struck, or bot lost access.\n"
+                                    f"Schedule has been removed."
+                                )
+                                await _cancel_schedule(sched_id)
+                                return
                             logger.error(f"[Schedule {sched_id}] msg {msg_id} error: {e}")
                             failed += 1
 
@@ -410,6 +429,25 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
             except FloodWait as e:
                 await asyncio.sleep(e.value)
             except Exception as e:
+                err_str = str(e).lower()
+                fatal_keywords = [
+                    "copyright", "banned", "blocked", "channel_private",
+                    "chat_write_forbidden", "user_banned_in_channel",
+                    "chat_admin_required", "forbidden", "not accessible",
+                    "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                ]
+                if any(k in err_str for k in fatal_keywords):
+                    logger.error(f"[Schedule {sched_id}] Fatal outer error: {e}")
+                    await bot.send_message(
+                        user_id,
+                        f"🚫 <b>Schedule Stopped</b> [<code>{sched_id}</code>]\n\n"
+                        f"From: <code>{from_id}</code> → <code>{to_id}</code>\n\n"
+                        f"<b>Reason:</b> <code>{e}</code>\n\n"
+                        f"Channel may be blocked, copyright struck, or bot lost access.\n"
+                        f"Schedule has been removed."
+                    )
+                    await _cancel_schedule(sched_id)
+                    return
                 logger.error(f"[Schedule {sched_id}] Run error: {e}")
                 await bot.send_message(user_id, f"⚠️ Schedule [<code>{sched_id}</code>] error: <code>{e}</code>")
 
