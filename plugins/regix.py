@@ -59,7 +59,7 @@ async def pub_(bot, message):
     await db.add_frwd(user)
     await send(client, user, "<b>ғᴏʀᴡᴀʀᴅɪɴɢ sᴛᴀʀᴛᴇᴅ <a href=https://t.me/dev_gagan>Dev Gagan</a></b>")
     sts.add(time=True)
-    sleep = 0.5 if _bot['is_bot'] else 2
+    sleep = 0.3 if _bot['is_bot'] else 0.5
     await msg_edit(m, "<code>Processing...</code>") 
     temp.IS_FRWD_CHAT.append(i.TO)
     if user not in temp.lock:
@@ -105,7 +105,7 @@ async def pub_(bot, message):
                         or completed <= 100): 
                       await forward(client, MSG, m, sts, protect)
                       sts.add('total_files', notcompleted)
-                      await asyncio.sleep(3)
+                      await asyncio.sleep(1)
                       MSG = []
                 else:
                    new_caption = custom_caption(message, caption)
@@ -364,7 +364,6 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                 except FloodWait as e:
                     wait = e.value
                     logger.warning(f"[LiveFwd] FloodWait {wait}s on msg {msg.id}")
-                    # Notify user once per flood event
                     if not flood_notified:
                         try:
                             await notify_bot.send_message(
@@ -377,7 +376,6 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                         except Exception:
                             pass
                     await asyncio.sleep(wait)
-                    # Retry this message
                     try:
                         await client.copy_message(
                             chat_id=to_id,
@@ -388,6 +386,30 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                     except Exception as retry_err:
                         logger.error(f"[LiveFwd] Retry failed msg {msg.id}: {retry_err}")
                 except Exception as e:
+                    err_str = str(e).lower()
+                    # Fatal errors — stop watcher and notify user
+                    fatal_keywords = [
+                        "copyright", "banned", "blocked", "channel_private",
+                        "chat_write_forbidden", "user_banned_in_channel",
+                        "chat_admin_required", "forbidden", "not accessible",
+                        "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                    ]
+                    if any(k in err_str for k in fatal_keywords):
+                        logger.error(f"[LiveFwd] Fatal error on msg {msg.id}: {e}")
+                        try:
+                            await notify_bot.send_message(
+                                user_id,
+                                f"🚫 <b>Live Forward Stopped</b>\n\n"
+                                f"From: <code>{from_id}</code> → <code>{to_id}</code>\n\n"
+                                f"<b>Reason:</b> <code>{e}</code>\n\n"
+                                f"Channel may be blocked, copyright struck, or bot lost access.\n"
+                                f"Watcher has been removed."
+                            )
+                        except Exception:
+                            pass
+                        temp.LIVE_WATCHERS.pop(key, None)
+                        await db.remove_live_watcher(user_id, from_id, to_id)
+                        return
                     logger.error(f"[LiveFwd] Error msg {msg.id}: {e}")
                     last_id = max(last_id, msg.id)  # skip broken msg
 
@@ -407,6 +429,29 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                     pass
             await asyncio.sleep(wait)
         except Exception as e:
+            err_str = str(e).lower()
+            fatal_keywords = [
+                "copyright", "banned", "blocked", "channel_private",
+                "chat_write_forbidden", "user_banned_in_channel",
+                "chat_admin_required", "forbidden", "not accessible",
+                "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+            ]
+            if any(k in err_str for k in fatal_keywords):
+                logger.error(f"[LiveFwd] Fatal outer error: {e}")
+                try:
+                    await notify_bot.send_message(
+                        user_id,
+                        f"🚫 <b>Live Forward Stopped</b>\n\n"
+                        f"From: <code>{from_id}</code> → <code>{to_id}</code>\n\n"
+                        f"<b>Reason:</b> <code>{e}</code>\n\n"
+                        f"Channel may be blocked, copyright struck, or bot lost access.\n"
+                        f"Watcher has been removed."
+                    )
+                except Exception:
+                    pass
+                temp.LIVE_WATCHERS.pop(key, None)
+                await db.remove_live_watcher(user_id, from_id, to_id)
+                return
             logger.error(f"[LiveFwd] Watcher crashed: {e}")
             if auto_restart and key in temp.LIVE_WATCHERS:
                 logger.info(f"[LiveFwd] Auto-restarting in 10s...")
