@@ -1,0 +1,270 @@
+import asyncio
+import os
+import logging
+import time
+import json
+import aiohttp
+from aiohttp import web
+from pyrogram import idle
+from bot import Bot
+from plugins.regix import restore_live_watchers
+from plugins.connections import restore_schedules, SCHEDULE_TASKS, _cancel_schedule
+from config import temp
+from database import db
+
+START_TIME = time.time()
+
+def get_uptime():
+    elapsed = time.time() - START_TIME
+    days, rem = divmod(elapsed, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{int(days)}d {int(hours)}h {int(minutes)}m {int(seconds)}s"
+
+# ── API token auth (set API_TOKEN env var in HF secrets) ──────────────────────
+API_TOKEN = os.environ.get("API_TOKEN", "")
+
+def check_auth(request):
+    if not API_TOKEN:
+        return True  # No token set — open (not recommended for prod)
+    token = request.headers.get("X-API-Token", "")
+    return token == API_TOKEN
+
+def unauthorized():
+    return web.Response(
+        text=json.dumps({"error": "Unauthorized"}),
+        content_type="application/json",
+        status=401
+    )
+
+def json_response(data, status=200):
+    return web.Response(
+        text=json.dumps(data),
+        content_type="application/json",
+        status=status
+    )
+
+# ── Route: GET / (status page / dashboard) ───────────────────────────────────
+async def handle_root(request):
+    # Serve the dashboard HTML
+    dashboard_path = os.path.join(os.path.dirname(__file__), "dashboard.html")
+    if os.path.exists(dashboard_path):
+        with open(dashboard_path, "r") as f:
+            return web.Response(text=f.read(), content_type="text/html")
+    return web.Response(text="<h1>FwdBot Running</h1>", content_type="text/html")
+
+# ── Route: GET /api/status ────────────────────────────────────────────────────
+async def api_status(request):
+    if not check_auth(request): return unauthorized()
+    live_count = len(temp.LIVE_WATCHERS)
+    batch_count = sum(len(v) for v in temp.lock.values())
+    sched_count = len(SCHEDULE_TASKS)
+    return json_response({
+        "status": "online",
+        "uptime": get_uptime(),
+        "live_watchers": live_count,
+        "batch_forwards": batch_count,
+        "schedules": sched_count,
+    })
+
+# ── Route: GET /api/live ──────────────────────────────────────────────────────
+async def api_live_list(request):
+    if not check_auth(request): return unauthorized()
+    watchers = []
+    for (from_id, to_id), info in temp.LIVE_WATCHERS.items():
+        watchers.append({
+            "from_id": from_id,
+            "to_id": to_id,
+            "user_id": info.get("user_id"),
+            "conn_name": info.get("conn_name", "default"),
+            "status": "running"
+        })
+    return json_response({"watchers": watchers})
+
+# ── Route: DELETE /api/live ───────────────────────────────────────────────────
+async def api_live_stop(request):
+    if not check_auth(request): return unauthorized()
+    try:
+        body = await request.json()
+        from_id = int(body["from_id"])
+        to_id = int(body["to_id"])
+    except Exception:
+        return json_response({"error": "Invalid body. Need from_id and to_id"}, 400)
+    key = (from_id, to_id)
+    if key not in temp.LIVE_WATCHERS:
+        return json_response({"error": "Watcher not found"}, 404)
+    user_id = temp.LIVE_WATCHERS[key].get("user_id")
+    temp.LIVE_WATCHERS.pop(key, None)
+    await db.remove_live_watcher(user_id, from_id, to_id)
+    return json_response({"ok": True, "stopped": f"{from_id} → {to_id}"})
+
+# ── Route: POST /api/live ─────────────────────────────────────────────────────
+async def api_live_start(request):
+    if not check_auth(request): return unauthorized()
+    try:
+        body = await request.json()
+        from_id = int(body["from_id"])
+        to_id = int(body["to_id"])
+        conn_name = body.get("conn_name") or None
+        user_id = int(body["user_id"])
+    except Exception:
+        return json_response({"error": "Invalid body"}, 400)
+    from plugins.regix import _start_live_watcher
+    ok, reason = await _start_live_watcher(request.app["bot"], user_id, from_id, to_id, conn_name=conn_name)
+    if not ok:
+        return json_response({"error": reason}, 400)
+    return json_response({"ok": True, "started": f"{from_id} → {to_id}"})
+
+# ── Route: GET /api/schedules ─────────────────────────────────────────────────
+async def api_sched_list(request):
+    if not check_auth(request): return unauthorized()
+    scheds = []
+    cursor = await db.get_all_schedules()
+    async for s in cursor:
+        scheds.append({
+            "sched_id": s["sched_id"],
+            "from_id": s["from_id"],
+            "to_id": s["to_id"],
+            "interval_label": s.get("interval_label"),
+            "last_forwarded_id": s.get("last_forwarded_id", s.get("from_msg", 1) - 1),
+            "running": s["sched_id"] in SCHEDULE_TASKS
+        })
+    return json_response({"schedules": scheds})
+
+# ── Route: DELETE /api/schedules ──────────────────────────────────────────────
+async def api_sched_cancel(request):
+    if not check_auth(request): return unauthorized()
+    try:
+        body = await request.json()
+        sched_id = body["sched_id"]
+    except Exception:
+        return json_response({"error": "Need sched_id"}, 400)
+    if sched_id not in SCHEDULE_TASKS:
+        return json_response({"error": "Schedule not found"}, 404)
+    await _cancel_schedule(sched_id)
+    return json_response({"ok": True, "cancelled": sched_id})
+
+# ── Route: GET /api/connections ───────────────────────────────────────────────
+async def api_conn_list(request):
+    if not check_auth(request): return unauthorized()
+    user_id = request.rel_url.query.get("user_id")
+    if not user_id:
+        return json_response({"error": "Need user_id query param"}, 400)
+    cursor = await db.get_all_connections(int(user_id))
+    conns = []
+    async for c in cursor:
+        bd = c.get("bot_data", {})
+        conns.append({
+            "name": c["name"],
+            "conn_type": c.get("conn_type", "all"),
+            "username": bd.get("username", "unknown"),
+            "is_bot": bd.get("is_bot", False),
+        })
+    return json_response({"connections": conns})
+
+# ── Route: DELETE /api/connections ────────────────────────────────────────────
+async def api_conn_delete(request):
+    if not check_auth(request): return unauthorized()
+    try:
+        body = await request.json()
+        user_id = int(body["user_id"])
+        name = body["name"]
+    except Exception:
+        return json_response({"error": "Need user_id and name"}, 400)
+    await db.delete_connection(user_id, name)
+    return json_response({"ok": True, "deleted": name})
+
+# ── Route: GET /api/batch ─────────────────────────────────────────────────────
+async def api_batch_list(request):
+    if not check_auth(request): return unauthorized()
+    from plugins.utils import STS
+    batches = []
+    for user_id, fids in temp.lock.items():
+        for fid in fids:
+            if temp.CANCEL.get(fid):
+                continue
+            sts = STS(fid)
+            if sts.verify():
+                i = sts.get(full=True)
+                total = i.total if i.total else 1
+                pct = int((i.fetched or 0) * 100 / total)
+                batches.append({
+                    "frwd_id": fid,
+                    "user_id": user_id,
+                    "fetched": i.fetched or 0,
+                    "forwarded": i.total_files or 0,
+                    "deleted": i.deleted or 0,
+                    "total": total,
+                    "percent": pct,
+                })
+    return json_response({"batches": batches})
+
+# ── Route: POST /api/batch/cancel ─────────────────────────────────────────────
+async def api_batch_cancel(request):
+    if not check_auth(request): return unauthorized()
+    try:
+        body = await request.json()
+        frwd_id = body.get("frwd_id")
+        user_id = body.get("user_id")
+    except Exception:
+        return json_response({"error": "Need frwd_id or user_id"}, 400)
+    if frwd_id:
+        temp.CANCEL[frwd_id] = True
+        return json_response({"ok": True, "cancelled": frwd_id})
+    if user_id:
+        fids = temp.lock.get(int(user_id), [])
+        for fid in fids:
+            temp.CANCEL[fid] = True
+        return json_response({"ok": True, "cancelled": len(fids)})
+    return json_response({"error": "Need frwd_id or user_id"}, 400)
+
+# ── Web server ────────────────────────────────────────────────────────────────
+async def web_server(bot):
+    app = web.Application()
+    app["bot"] = bot
+
+    app.add_routes([
+        web.get('/', handle_root),
+        web.get('/api/status', api_status),
+        web.get('/api/live', api_live_list),
+        web.post('/api/live', api_live_start),
+        web.delete('/api/live', api_live_stop),
+        web.get('/api/schedules', api_sched_list),
+        web.delete('/api/schedules', api_sched_cancel),
+        web.get('/api/connections', api_conn_list),
+        web.delete('/api/connections', api_conn_delete),
+        web.get('/api/batch', api_batch_list),
+        web.post('/api/batch/cancel', api_batch_cancel),
+    ])
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get('PORT', 7860))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    logging.info(f"Web server started on port {port}")
+
+async def ping_server():
+    while True:
+        await asyncio.sleep(300)
+        try:
+            port = int(os.environ.get('PORT', 7860))
+            url = f'http://127.0.0.1:{port}'
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url) as resp:
+                    logging.info(f"Self-ping to {url}: Status {resp.status}")
+        except Exception as e:
+            logging.error(f"Self-ping failed: {e}")
+
+async def main():
+    bot = Bot()
+    await bot.start()
+    await restore_live_watchers(bot)
+    await restore_schedules(bot)
+    await web_server(bot)
+    asyncio.create_task(ping_server())
+    await idle()
+    await bot.stop()
+
+if __name__ == "__main__":
+    asyncio.run(main())
