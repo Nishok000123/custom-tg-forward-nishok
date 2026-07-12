@@ -1,5 +1,5 @@
 ---
-title: Auto Forward Bot V2
+title: TelegramImage
 emoji: 🤖
 colorFrom: blue
 colorTo: green
@@ -13,12 +13,10 @@ pinned: false
 
 # Advance Content Saver Bot
 
-Advance Telegram Bot that can work as Message/Files Forwarder from Restricted or Non-Restricted Channels/Groups/Bots. It can save files even if the channel have restrictions of forwarding or else.
+Telegram Image Generator for my personal use
 
 ## What can this bot do
-- Forward public/private channel messages for private user login needed as forward method
-- Save/clone individual post by its post link
-- Can save multiple post link via `batch` command up to 10K
+- Telegram image generator
 
 ## Deployment Methods
 
