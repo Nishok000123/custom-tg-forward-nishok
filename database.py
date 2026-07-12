@@ -203,14 +203,37 @@ class Database:
     async def delete_schedule(self, sched_id: str):
         await self.sched.delete_many({"sched_id": sched_id})
 
-    async def save_live_watcher(self, user_id: int, from_id: int, to_id: int, conn_name: str = None):
+    # ── Live watchers (with titles) ────────────────────────────────────────────
+    async def save_live_watcher(
+        self,
+        user_id: int,
+        from_id: int,
+        to_id: int,
+        conn_name: str = None,
+        from_title: str = None,
+        to_title: str = None,
+        from_username: str = None,
+        to_username: str = None,
+    ):
         key = {"user_id": user_id, "from_id": from_id, "to_id": to_id}
-        await self.live.update_one(key, {"$set": {**key, "conn_name": conn_name}}, upsert=True)
+        data = {
+            **key,
+            "conn_name": conn_name,
+            "from_title": from_title or str(from_id),
+            "to_title": to_title or str(to_id),
+            "from_username": from_username,
+            "to_username": to_username,
+        }
+        await self.live.update_one(key, {"$set": data}, upsert=True)
 
     async def remove_live_watcher(self, user_id: int, from_id: int, to_id: int):
         await self.live.delete_many({"user_id": user_id, "from_id": from_id, "to_id": to_id})
 
-    async def get_all_live_watchers(self):
-        return self.live.find({})
+    async def get_all_live_watchers(self, user_id: int = None):
+        query = {"user_id": user_id} if user_id is not None else {}
+        return self.live.find(query)
+
+    async def get_live_watcher(self, user_id: int, from_id: int, to_id: int):
+        return await self.live.find_one({"user_id": user_id, "from_id": from_id, "to_id": to_id})
 
 db = Database(Config.DATABASE_URI, Config.DATABASE_NAME)
