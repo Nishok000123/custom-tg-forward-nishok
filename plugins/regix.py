@@ -36,92 +36,161 @@ async def pub_(bot, message):
       await message.answer("your are clicking on my old button", show_alert=True)
       return await message.message.delete()
     i = sts.get(full=True)
-    if i.TO in temp.IS_FRWD_CHAT:
-      return await message.answer("In Target chat a task is progressing. please wait until task complete", show_alert=True)
-    m = await msg_edit(message.message, "<code>verifying your data's, please wait.</code>")
+    to_list_chk = sts.get("TO_LIST") or [{"chat_id": i.TO}]
+    for t in to_list_chk:
+        tid = t.get("chat_id") if isinstance(t, dict) else t
+        if tid in temp.IS_FRWD_CHAT:
+            return await message.answer(
+                "A target chat already has a job running. Wait or /cancel.",
+                show_alert=True,
+            )
+    m = await msg_edit(message.message, "<code>Verifying…</code>")
     _bot, caption, forward_tag, data, protect, button = await sts.get_data(user)
     if not _bot:
-      return await msg_edit(m, "<code>You didn't added any bot. Please add a bot using /settings !</code>", wait=True)
+      return await msg_edit(m, "<code>No bot/session. Use /settings first.</code>", wait=True)
     try:
       client = await start_clone_bot(CLIENT.client(_bot))
     except Exception as e:  
       return await m.edit(e)
-    await msg_edit(m, "<code>processing..</code>")
-    try: 
-       await client.get_messages(sts.get("FROM"), 1)
-    except:
-       await msg_edit(m, f"**Source chat may be a private channel / group. Use userbot (user must be member over there) or  if Make Your [Bot](t.me/{_bot['username']}) an admin over there**", retry_btn(frwd_id), True)
-       return await stop(client, user, frwd_id)
-    try:
-       k = await client.send_message(i.TO, "Testing")
-       await k.delete()
-    except:
-       await msg_edit(m, f"**Please Make Your [UserBot / Bot](t.me/{_bot['username']}) Admin In Target Channel With Full Permissions**", retry_btn(frwd_id), True)
-       return await stop(client, user, frwd_id)
+    await msg_edit(m, "<code>Starting…</code>")
     temp.forwardings += 1
     await db.add_frwd(user)
-    await send(client, user, "<b>ғᴏʀᴡᴀʀᴅɪɴɢ sᴛᴀʀᴛᴇᴅ <a href=https://t.me/dev_gagan>Dev Gagan</a></b>")
+    # Status only on this bot message — never spam Saved Messages / userbot DM
     sts.add(time=True)
     sleep = 0.3 if _bot['is_bot'] else 0.5
-    await msg_edit(m, "<code>Processing...</code>") 
-    temp.IS_FRWD_CHAT.append(i.TO)
+    await msg_edit(m, "<code>Processing…</code>")
+
+    from_list = sts.get("FROM_LIST") or [{"chat_id": sts.get("FROM"), "last_msg_id": sts.get("limit"), "continuous": getattr(sts, "continuous", False)}]
+    to_list = sts.get("TO_LIST") or [{"chat_id": sts.get("TO"), "topic": sts.get("TO_TOPIC")}]
+    # normalize from_list entries
+    norm_from = []
+    for s in from_list:
+        if isinstance(s, dict):
+            norm_from.append(s)
+        else:
+            norm_from.append({"chat_id": s, "last_msg_id": sts.get("limit"), "continuous": False})
+    norm_to = []
+    for t in to_list:
+        if isinstance(t, dict):
+            norm_to.append(t)
+        else:
+            norm_to.append({"chat_id": t, "topic": None})
+
+    # lock all target chats
+    for t in norm_to:
+        tid = t.get("chat_id")
+        if tid not in temp.IS_FRWD_CHAT:
+            temp.IS_FRWD_CHAT.append(tid)
     if user not in temp.lock:
         temp.lock[user] = []
     temp.lock[user].append(frwd_id)
-    if True:
-        try:
-          MSG = []
-          pling=0
-          await edit(m, 'Progressing', 10, sts)
-          print(f"Starting Forwarding Process... From :{sts.get('FROM')} To: {sts.get('TO')} Totel: {sts.get('limit')} stats : {sts.get('skip')})")
 
-          is_continuous = getattr(sts, 'continuous', False)
+    try:
+        pling = 0
+        await edit(m, "Progressing", 10, sts)
+        for src in norm_from:
+            if await is_cancelled(client, user, m, sts):
+                return
+            from_id = src.get("chat_id")
+            limit = int(src.get("last_msg_id") or sts.get("limit") or 1)
+            is_continuous = bool(src.get("continuous") or getattr(sts, "continuous", False))
+            # probe source
+            try:
+                await client.get_messages(from_id, 1)
+            except Exception:
+                await msg_edit(
+                    m,
+                    f"**Cannot read source** <code>{from_id}</code>. "
+                    f"Use userbot member or bot admin there.",
+                    retry_btn(frwd_id), True,
+                )
+                continue
 
-          async for message in client.iter_messages(
-            client,
-            chat_id=sts.get('FROM'), 
-            limit=int(sts.get('limit')), 
-            offset=int(sts.get('skip')) if sts.get('skip') else 0,
-            continuous=is_continuous
-            ):
+            for tgt in norm_to:
                 if await is_cancelled(client, user, m, sts):
-                   return
-                if pling %20 == 0: 
-                   await edit(m, 'Progressing', 10, sts)
-                pling += 1
-                sts.add('fetched')
-                if message == "DUPLICATE":
-                   sts.add('duplicate')
-                   continue 
-                elif message == "FILTERED":
-                   sts.add('filtered')
-                   continue 
-                if message.empty or message.service:
-                   sts.add('deleted')
-                   continue
-                if forward_tag:
-                   MSG.append(message.id)
-                   notcompleted = len(MSG)
-                   completed = sts.get('total') - sts.get('fetched')
-                   if ( notcompleted >= 100 
-                        or completed <= 100): 
-                      await forward(client, MSG, m, sts, protect)
-                      sts.add('total_files', notcompleted)
-                      await asyncio.sleep(1)
-                      MSG = []
-                else:
-                   new_caption = custom_caption(message, caption)
-                   details = {"msg_id": message.id, "media": media(message), "caption": new_caption, 'button': button, "protect": protect}
-                   await copy(client, details, m, sts)
-                   sts.add('total_files')
-                   await asyncio.sleep(sleep) 
-        except Exception as e:
-            await msg_edit(m, f'<b>ERROR:</b>\n<code>{e}</code>', wait=True)
-            temp.IS_FRWD_CHAT.remove(sts.TO)
-            return await stop(client, user, frwd_id)
-        temp.IS_FRWD_CHAT.remove(sts.TO)
-        await send(client, user, "<b>🎉 ғᴏʀᴡᴀᴅɪɴɢ ᴄᴏᴍᴘʟᴇᴛᴇᴅ 🥀 <a href=https://t.me/dev_gagan>SUPPORT</a>🥀</b>")
-        await edit(m, 'Completed', "completed", sts) 
+                    return
+                to_id = tgt.get("chat_id")
+                to_topic = tgt.get("topic")
+                # update STS current pair for copy/forward helpers
+                STATUS = sts.data
+                if frwd_id in STATUS:
+                    STATUS[frwd_id]["FROM"] = from_id
+                    STATUS[frwd_id]["TO"] = to_id
+                    STATUS[frwd_id]["TO_TOPIC"] = to_topic
+                    STATUS[frwd_id]["limit"] = limit
+
+                try:
+                    k = await client.send_message(to_id, "·")
+                    await k.delete()
+                except Exception:
+                    await msg_edit(
+                        m,
+                        f"**Cannot write target** <code>{to_id}</code>. "
+                        f"Make session admin there.",
+                        retry_btn(frwd_id), True,
+                    )
+                    continue
+
+                MSG = []
+                logger.info(f"Forward {from_id} → {to_id} limit={limit} skip={sts.get('skip')}")
+                async for message in client.iter_messages(
+                    client,
+                    chat_id=from_id,
+                    limit=int(limit),
+                    offset=int(sts.get("skip") or 0),
+                    continuous=is_continuous,
+                ):
+                    if await is_cancelled(client, user, m, sts):
+                        return
+                    if pling % 20 == 0:
+                        await edit(m, "Progressing", 10, sts)
+                    pling += 1
+                    sts.add("fetched")
+                    if message == "DUPLICATE":
+                        sts.add("duplicate")
+                        continue
+                    elif message == "FILTERED":
+                        sts.add("filtered")
+                        continue
+                    if getattr(message, "empty", False) or getattr(message, "service", False):
+                        sts.add("deleted")
+                        continue
+                    if forward_tag:
+                        MSG.append(message.id)
+                        notcompleted = len(MSG)
+                        completed = sts.get("total") - sts.get("fetched")
+                        if notcompleted >= 100 or completed <= 100:
+                            await forward(client, MSG, m, sts, protect)
+                            sts.add("total_files", notcompleted)
+                            await asyncio.sleep(1)
+                            MSG = []
+                    else:
+                        new_caption = custom_caption(message, caption)
+                        details = {
+                            "msg_id": message.id,
+                            "media": media(message),
+                            "caption": new_caption,
+                            "button": button,
+                            "protect": protect,
+                        }
+                        await copy(client, details, m, sts)
+                        sts.add("total_files")
+                        await asyncio.sleep(sleep)
+                if MSG:
+                    await forward(client, MSG, m, sts, protect)
+                    sts.add("total_files", len(MSG))
+
+        await edit(m, "Completed", "completed", sts)
+    except Exception as e:
+        await msg_edit(m, f"<b>ERROR:</b>\n<code>{e}</code>", wait=True)
+    finally:
+        for t in norm_to:
+            tid = t.get("chat_id")
+            if tid in temp.IS_FRWD_CHAT:
+                try:
+                    temp.IS_FRWD_CHAT.remove(tid)
+                except ValueError:
+                    pass
         await stop(client, user, frwd_id)
             
 async def copy(bot, msg, m, sts):
@@ -233,22 +302,25 @@ async def edit(msg, title, status, sts):
    estimated_total_time = estimated_total_time if estimated_total_time != '' else '0 s'
 
    text = TEXT.format(i.fetched, i.total_files, i.duplicate, i.deleted, i.skip, status, percentage, estimated_total_time, progress)
-   if status in ["cancelled", "completed"]:
-      button.append(
-         [InlineKeyboardButton('Support', url='https://t.me/dev_gagan'),
-         InlineKeyboardButton('Updates', url='https://t.me/dev_gagan')]
-         )
+   if status not in ["cancelled", "completed"]:
+      button.append([InlineKeyboardButton("• Cancel", f"terminate_frwd#{i.id}")])
    else:
-      button.append([InlineKeyboardButton('• ᴄᴀɴᴄᴇʟ', f'terminate_frwd#{i.id}')])
+      button.append([InlineKeyboardButton("• Menu", "menu#main")])
    await msg_edit(msg, text, InlineKeyboardMarkup(button))
    
 async def is_cancelled(client, user, msg, sts):
    frwd_id = sts.id
    if temp.CANCEL.get(frwd_id)==True:
-      if sts.TO in temp.IS_FRWD_CHAT:
-         temp.IS_FRWD_CHAT.remove(sts.TO)
+      to_list = sts.get("TO_LIST") or [{"chat_id": sts.TO}]
+      for t in to_list:
+         tid = t.get("chat_id") if isinstance(t, dict) else t
+         if tid in temp.IS_FRWD_CHAT:
+            try:
+               temp.IS_FRWD_CHAT.remove(tid)
+            except ValueError:
+               pass
       await edit(msg, "Cancelled", "completed", sts)
-      await send(client, user, "<b>❌ Forwarding Process Cancelled</b>")
+      # no extra DM / Saved Messages noise
       await stop(client, user, frwd_id)
       return True 
    return False 
@@ -1059,40 +1131,6 @@ async def stoplive_all_btn(bot, query):
             stopped += 1
     await query.answer(f"Stopped {stopped} watcher(s).", show_alert=True)
     await query.message.edit(f"🔴 All <b>{stopped}</b> live watcher(s) stopped.")
-
-
-@Client.on_message(filters.private & filters.command("status"))
-async def forward_status(bot, message):
-    """Show all active batch forwards and live watchers."""
-    user_id = message.from_user.id
-
-    active_batches = [fid for fid in temp.lock.get(user_id, []) if not temp.CANCEL.get(fid)]
-    live = [
-        (k, v) for k, v in temp.LIVE_WATCHERS.items()
-        if isinstance(k, tuple) and len(k) == 2 and v.get("user_id") == user_id
-    ]
-
-    if not active_batches and not live:
-        return await message.reply("No active forwards or live watchers.")
-
-    text = "<b>📊 Forward Status</b>\n\n"
-
-    if active_batches:
-        text += f"<b>Batch Forwards:</b> {len(active_batches)} running\n"
-        for fid in active_batches:
-            sts = STS(fid)
-            if sts.verify():
-                i = sts.get(full=True)
-                pct = int(i.fetched * 100 / i.total) if i.total else 0
-                text += f"  • <code>{fid}</code> — {pct}% ({i.fetched}/{i.total})\n"
-        text += "\n"
-
-    if live:
-        text += f"<b>Live Watchers:</b> {len(live)} active\n"
-        for (fid, tid), meta in live:
-            text += f"  • {_live_label(fid, tid, meta)}\n"
-
-    await message.reply(text)
 
 
 async def restore_live_watchers(bot):

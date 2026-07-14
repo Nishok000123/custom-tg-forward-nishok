@@ -1,152 +1,346 @@
+"""
+Batch forward — free-form multi-source & multi-target.
+No need to pre-add targets in settings.
+"""
 import re
-import asyncio 
-from .utils import STS
+import asyncio
+from .utils import STS, resolve_chat, format_chat_label, get_client_for_user
 from database import db
-from config import temp 
+from config import temp
 from translation import Translation
 from pyrogram import Client, filters, enums
-from pyrogram.errors import FloodWait 
+from pyrogram.errors import FloodWait
 from pyrogram.errors.exceptions.not_acceptable_406 import ChannelPrivate as PrivateChat
-from pyrogram.errors.exceptions.bad_request_400 import ChannelInvalid, ChatAdminRequired, UsernameInvalid, UsernameNotModified, ChannelPrivate
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
- 
-#===================Run Function===================#
+from pyrogram.errors.exceptions.bad_request_400 import (
+    ChannelInvalid, UsernameInvalid, UsernameNotModified, ChannelPrivate
+)
+from pyrogram.types import (
+    InlineKeyboardButton, InlineKeyboardMarkup,
+    KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+)
+
+
+def _parse_msg_id_from_link(text: str):
+    """Return (chat_ref, last_msg_id) from t.me link or None."""
+    regex = re.compile(
+        r"(https?://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?"
+        r"(\d+|[a-zA-Z_0-9]+)/(?:\d+/)?(\d+)$"
+    )
+    match = regex.search((text or "").replace("?single", ""))
+    if not match:
+        return None
+    chat_id = match.group(4)
+    last_msg_id = int(match.group(5))
+    if chat_id.isnumeric():
+        chat_id = int(("-100" + chat_id))
+    return chat_id, last_msg_id
+
+
+async def _resolve_target_entry(client, message_or_text, bot):
+    """Resolve one target: Message or text → {chat_id, topic, title, username}."""
+    from .transfer import parse_dest
+    topic_id = None
+    query = message_or_text
+
+    if isinstance(message_or_text, str):
+        dest, topic_id = parse_dest(message_or_text.strip())
+        if dest is not None and topic_id is not None:
+            query = dest
+        else:
+            query = message_or_text.strip()
+
+    chat, err = await resolve_chat(client, query, join_if_invite=False)
+    if not chat:
+        # try main bot
+        chat, err = await resolve_chat(bot, query, join_if_invite=False)
+    if not chat:
+        return None, err or "Cannot resolve target"
+    return {
+        "chat_id": chat.id,
+        "topic": topic_id,
+        "title": chat.title or getattr(chat, "first_name", None) or str(chat.id),
+        "username": getattr(chat, "username", None),
+    }, None
+
+
+async def _resolve_source_entry(client, message, bot, _bot_data):
+    """
+    Resolve one source message into {chat_id, title, last_msg_id, continuous}.
+    """
+    continuous = False
+    last_msg_id = 1
+    text = (message.text or "").strip() if message.text else ""
+
+    if text and text.lower() in ("me", "saved"):
+        if _bot_data.get("is_bot"):
+            return None, "Saved Messages need a userbot session."
+        # ask mode later — mark special
+        return {
+            "chat_id": "me",
+            "title": "Saved Messages",
+            "last_msg_id": None,  # filled later
+            "continuous": False,
+            "needs_saved_setup": True,
+        }, None
+
+    if text and not message.forward_date:
+        parsed = _parse_msg_id_from_link(text)
+        if parsed:
+            chat_id, last_msg_id = parsed
+            title = str(chat_id)
+            try:
+                ch = await client.get_chat(chat_id)
+                title = ch.title or getattr(ch, "first_name", title)
+            except Exception:
+                try:
+                    ch = await bot.get_chat(chat_id)
+                    title = ch.title or getattr(ch, "first_name", title)
+                except Exception:
+                    title = "private"
+            return {
+                "chat_id": chat_id,
+                "title": title,
+                "last_msg_id": last_msg_id,
+                "continuous": False,
+            }, None
+        # plain @ or id as source (start from recent)
+        chat, err = await resolve_chat(client, text)
+        if not chat:
+            chat, err = await resolve_chat(bot, text)
+        if not chat:
+            return None, err or "Invalid source"
+        # use high msg id as "up to latest"
+        last_msg_id = 10_000_000
+        return {
+            "chat_id": chat.id,
+            "title": chat.title or getattr(chat, "first_name", str(chat.id)),
+            "last_msg_id": last_msg_id,
+            "continuous": False,
+        }, None
+
+    if message.forward_from_chat:
+        last_msg_id = message.forward_from_message_id or 10_000_000
+        chat = message.forward_from_chat
+        chat_id = chat.username or chat.id
+        if last_msg_id is None:
+            return None, "Anonymous admin forward — send last message link instead."
+        return {
+            "chat_id": chat_id if isinstance(chat_id, str) else chat.id,
+            "title": chat.title or str(chat.id),
+            "last_msg_id": last_msg_id,
+            "continuous": False,
+        }, None
+
+    return None, "Send link, @username, ID, forward, or me/saved."
+
 
 @Client.on_message(filters.private & filters.command(["fwd", "forward"]))
 async def run(bot, message):
-    buttons = []
-    btn_data = {}
     user_id = message.from_user.id
     _bot = await db.get_bot(user_id)
     if not _bot:
-      return await message.reply("<code>You didn't added any bot. Please add a bot using /settings !</code>")
-    channels = await db.get_user_channels(user_id)
-    if not channels:
-       return await message.reply_text("please set a to channel in /settings before forwarding")
-    to_topic = None
-    if len(channels) > 1:
-       for channel in channels:
-          label = channel['title']
-          if channel.get('topic_id'):
-             label = f"{label} (topic {channel['topic_id']})"
-          buttons.append([KeyboardButton(label)])
-          btn_data[label] = channel
-       buttons.append([KeyboardButton("cancel")]) 
-       _toid = await bot.ask(message.chat.id, Translation.TO_MSG.format(_bot['name'], _bot['username']), reply_markup=ReplyKeyboardMarkup(buttons, one_time_keyboard=True, resize_keyboard=True))
-       if _toid.text.startswith(('/', 'cancel')):
-          return await message.reply_text(Translation.CANCEL, reply_markup=ReplyKeyboardRemove())
-       to_title = _toid.text
-       ch = btn_data.get(to_title)
-       if not ch:
-          return await message.reply_text("wrong channel choosen !", reply_markup=ReplyKeyboardRemove())
-       toid = ch['chat_id']
-       to_topic = ch.get('topic_id')
-       to_title = ch.get('title') or to_title
-    else:
-       toid = channels[0]['chat_id']
-       to_title = channels[0]['title']
-       to_topic = channels[0].get('topic_id')
-    fromid = await bot.ask(message.chat.id, Translation.FROM_MSG, reply_markup=ReplyKeyboardRemove())
-    if fromid.text and fromid.text.startswith('/'):
-        await message.reply(Translation.CANCEL)
-        return 
+        return await message.reply(
+            "No session yet. Add bot/userbot in /settings first."
+        )
 
-    continuous = False
+    # Client for resolving chats
+    client, bot_or_err = await get_client_for_user(user_id, None)
+    used_main = False
+    if not client:
+        client = bot
+        used_main = True
+        bot_or_err = _bot
 
-    # Handle "Saved Messages" input
-    if fromid.text and fromid.text.lower() in ["me", "saved"]:
-        if _bot.get('is_bot'):
-            return await message.reply("<b>You cannot forward from Saved Messages using a Bot. Please add a Userbot session via /settings to use this feature.</b>")
+    sources = []
+    targets = []
 
-        chat_id = "me"
-        title = "Saved Messages"
+    try:
+        # ── SOURCES ──────────────────────────────────────────────────────────
+        await message.reply(
+            Translation.FROM_MSG,
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        while True:
+            src_msg = await bot.ask(message.chat.id, "➕ Source (or <code>done</code>):", timeout=600)
+            if not src_msg:
+                return await message.reply(Translation.CANCEL)
+            t = (src_msg.text or "").strip().lower() if src_msg.text else ""
+            if t in ("/cancel", "cancel"):
+                return await message.reply(Translation.CANCEL, reply_markup=ReplyKeyboardRemove())
+            if t == "done":
+                if not sources:
+                    await message.reply("Add at least one source first.")
+                    continue
+                break
 
-        # Ask for mode: Batch vs Live
-        mode_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_MODE)
-        if mode_msg.text.startswith('/'):
-             await message.reply(Translation.CANCEL)
-             return
+            entry, err = await _resolve_source_entry(client, src_msg, bot, _bot)
+            if err:
+                await message.reply(f"❌ {err}")
+                continue
 
-        if "live" in mode_msg.text.lower() or "2" in mode_msg.text:
-            continuous = True
-            last_msg_id = 1000000
-        else:
-            limit_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_LIMIT)
-            if limit_msg.text.startswith('/'):
-                 await message.reply(Translation.CANCEL)
-                 return
+            # Saved Messages extra steps
+            if entry.get("needs_saved_setup"):
+                mode_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_MODE)
+                if mode_msg.text and mode_msg.text.startswith("/"):
+                    return await message.reply(Translation.CANCEL)
+                if mode_msg.text and ("live" in mode_msg.text.lower() or mode_msg.text.strip() == "2"):
+                    entry["continuous"] = True
+                    entry["last_msg_id"] = 1_000_000
+                else:
+                    limit_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_LIMIT)
+                    if limit_msg.text and limit_msg.text.startswith("/"):
+                        return await message.reply(Translation.CANCEL)
+                    if limit_msg.text and limit_msg.text.lower() == "all":
+                        entry["last_msg_id"] = 10_000_000
+                    elif limit_msg.text and limit_msg.text.isdigit():
+                        entry["last_msg_id"] = int(limit_msg.text)
+                    else:
+                        await message.reply("Invalid number.")
+                        continue
+                entry.pop("needs_saved_setup", None)
 
-            if limit_msg.text.lower() == "all":
-                 last_msg_id = 10000000
-            elif not limit_msg.text.isdigit():
-                 await message.reply("Invalid number.")
-                 return
-            else:
-                 last_msg_id = int(limit_msg.text)
+            sources.append(entry)
+            await message.reply(
+                f"✅ Source #{len(sources)}: <b>{entry['title']}</b>\n"
+                f"Send more or <code>done</code>."
+            )
 
-    elif fromid.text and not fromid.forward_date:
-        # FIX: Added (?:\d+/)? to support topic/thread links like t.me/c/CHAT_ID/TOPIC_ID/MSG_ID
-        regex = re.compile(r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?(\d+|[a-zA-Z_0-9]+)/(?:\d+/)?(\d+)$")
-        match = regex.search(fromid.text.replace("?single", ""))
-        if not match:
-            return await message.reply('Invalid link')
-        chat_id = match.group(4)
-        last_msg_id = int(match.group(5))
-        if chat_id.isnumeric():
-            chat_id = int(("-100" + chat_id))
-    elif fromid.forward_from_chat.type in [enums.ChatType.CHANNEL]:
-        last_msg_id = fromid.forward_from_message_id
-        chat_id = fromid.forward_from_chat.username or fromid.forward_from_chat.id
-        if last_msg_id == None:
-           return await message.reply_text("**This may be a forwarded message from a group and sended by anonymous admin. instead of this please send last message link from group**")
-    else:
-        await message.reply_text("**invalid !**")
-        return 
+        # ── TARGETS ──────────────────────────────────────────────────────────
+        # Optional keyboard of saved channels + free form
+        buttons = []
+        btn_data = {}
+        channels = await db.get_user_channels(user_id)
+        for channel in channels:
+            label = channel["title"]
+            if channel.get("topic_id"):
+                label = f"{label} · t{channel['topic_id']}"
+            # avoid keyboard collision
+            while label in btn_data:
+                label = label + "·"
+            buttons.append([KeyboardButton(label)])
+            btn_data[label] = channel
+        buttons.append([KeyboardButton("done")])
+        buttons.append([KeyboardButton("cancel")])
 
-    if chat_id != "me":
+        await message.reply(
+            Translation.TO_MSG,
+            reply_markup=ReplyKeyboardMarkup(buttons, resize_keyboard=True, one_time_keyboard=False)
+            if buttons else ReplyKeyboardRemove(),
+        )
+
+        while True:
+            tgt_msg = await bot.ask(message.chat.id, "➕ Target (or <code>done</code>):", timeout=600)
+            if not tgt_msg:
+                return await message.reply(Translation.CANCEL, reply_markup=ReplyKeyboardRemove())
+            t = (tgt_msg.text or "").strip() if tgt_msg.text else ""
+            tl = t.lower()
+            if tl in ("/cancel", "cancel"):
+                return await message.reply(Translation.CANCEL, reply_markup=ReplyKeyboardRemove())
+            if tl == "done":
+                if not targets:
+                    await message.reply("Add at least one target first.")
+                    continue
+                break
+
+            # Saved channel button
+            if t in btn_data:
+                ch = btn_data[t]
+                targets.append({
+                    "chat_id": ch["chat_id"],
+                    "topic": ch.get("topic_id"),
+                    "title": ch.get("title") or str(ch["chat_id"]),
+                    "username": None,
+                })
+                await message.reply(
+                    f"✅ Target #{len(targets)}: <b>{targets[-1]['title']}</b>\n"
+                    f"More or <code>done</code>."
+                )
+                continue
+
+            entry, err = await _resolve_target_entry(client, tgt_msg if not t else t, bot)
+            if err:
+                await message.reply(f"❌ {err}")
+                continue
+            targets.append(entry)
+            topic_note = f" / topic {entry['topic']}" if entry.get("topic") else ""
+            await message.reply(
+                f"✅ Target #{len(targets)}: <b>{entry['title']}</b>{topic_note}\n"
+                f"More or <code>done</code>."
+            )
+
+        await message.reply("…", reply_markup=ReplyKeyboardRemove())
+
+        # ── SKIP + MODE ──────────────────────────────────────────────────────
+        skipno = await bot.ask(message.chat.id, Translation.SKIP_MSG)
+        if skipno.text and skipno.text.startswith("/"):
+            return await message.reply(Translation.CANCEL)
         try:
-            title = (await bot.get_chat(chat_id)).title
-        except (PrivateChat, ChannelPrivate, ChannelInvalid):
-            title = "private" if fromid.text else fromid.forward_from_chat.title
-        except (UsernameInvalid, UsernameNotModified):
-            return await message.reply('Invalid Link specified.')
-        except Exception as e:
-            return await message.reply(f'Errors - {e}')
+            skip_n = int((skipno.text or "0").strip())
+        except ValueError:
+            skip_n = 0
 
-    skipno = await bot.ask(message.chat.id, Translation.SKIP_MSG)
-    if skipno.text.startswith('/'):
-        await message.reply(Translation.CANCEL)
-        return
+        mode_ask = await bot.ask(
+            message.chat.id,
+            "<b>✦ Transfer mode</b>\n\n"
+            "• <code>auto</code> — copy, then download if restricted\n"
+            "• <code>download</code> — always download+reupload\n\n"
+            "Send <code>auto</code> or <code>download</code>",
+        )
+        if mode_ask.text and mode_ask.text.startswith("/"):
+            return await message.reply(Translation.CANCEL)
+        force_download = "download" in (mode_ask.text or "").lower() or (mode_ask.text or "").strip() == "2"
 
-    mode_ask = await bot.ask(
-        message.chat.id,
-        "<b>Transfer mode</b>\n\n"
-        "1. <code>auto</code> — copy first, download+reupload if restricted (default)\n"
-        "2. <code>download</code> — always download+reupload (best for restricted)\n\n"
-        "Send <code>auto</code> or <code>download</code>"
-    )
-    if mode_ask.text.startswith('/'):
-        await message.reply(Translation.CANCEL)
-        return
-    force_download = "download" in mode_ask.text.lower() or mode_ask.text.strip() == "2"
+        # ── CONFIRM ──────────────────────────────────────────────────────────
+        from_lines = "\n".join(
+            f"• <code>{s['title']}</code> (up to msg {s['last_msg_id']})" for s in sources
+        )
+        to_lines = "\n".join(
+            f"• <code>{t['title']}</code>"
+            + (f" topic/{t['topic']}" if t.get("topic") else "")
+            for t in targets
+        )
+        continuous = any(s.get("continuous") for s in sources)
+        pairs = len(sources) * len(targets)
 
-    forward_id = f"{user_id}-{skipno.id}"
-    buttons = [[
-        InlineKeyboardButton('Yes', callback_data=f"start_public_{forward_id}"),
-        InlineKeyboardButton('No', callback_data="close_btn")
-    ]]
-    reply_markup = InlineKeyboardMarkup(buttons)
-    topic_note = f" topic/{to_topic}" if to_topic else ""
-    mode_note = "download" if force_download else "auto"
-    await message.reply_text(
-        text=Translation.DOUBLE_CHECK.format(
-            botname=_bot['name'], botuname=_bot['username'],
-            from_chat=title, to_chat=f"{to_title}{topic_note}", skip=skipno.text
-        ) + f"\n\n<b>Mode:</b> <code>{mode_note}</code> (restricted-safe)",
-        disable_web_page_preview=True,
-        reply_markup=reply_markup
-    )
-    STS(forward_id).store(
-        chat_id, toid, int(skipno.text), int(last_msg_id),
-        continuous=continuous, to_topic=to_topic, force_download=force_download,
-    )
+        forward_id = f"{user_id}-{skipno.id}"
+        reply_markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Yes — start", callback_data=f"start_public_{forward_id}"),
+            InlineKeyboardButton("No", callback_data="close_btn"),
+        ]])
+
+        await message.reply_text(
+            Translation.DOUBLE_CHECK.format(
+                botname=_bot.get("name", "bot"),
+                botuname=_bot.get("username", "bot"),
+                from_chat=from_lines,
+                to_chat=to_lines,
+                skip=skip_n,
+            )
+            + f"\n\n<b>Mode:</b> <code>{'download' if force_download else 'auto'}</code>"
+            + f"\n<b>Jobs:</b> <code>{pairs}</code> (sources × targets)"
+            + (f"\n<b>Live continuous:</b> yes" if continuous else ""),
+            disable_web_page_preview=True,
+            reply_markup=reply_markup,
+        )
+
+        # Use first source/target as primary STS fields; lists for multi loop
+        first_src = sources[0]
+        first_tgt = targets[0]
+        # last_msg_id used as limit upper bound in iter_messages
+        STS(forward_id).store(
+            first_src["chat_id"],
+            first_tgt["chat_id"],
+            skip_n,
+            int(first_src["last_msg_id"]),
+            continuous=continuous,
+            to_topic=first_tgt.get("topic"),
+            force_download=force_download,
+            from_list=sources,
+            to_list=targets,
+        )
+    finally:
+        if not used_main and client and client is not bot:
+            try:
+                await client.stop()
+            except Exception:
+                pass

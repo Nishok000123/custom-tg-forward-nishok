@@ -13,8 +13,7 @@ from pyrogram.errors import PeerIdInvalid, ChannelInvalid
 CLIENT = CLIENT()
 COMPLETED_BTN = InlineKeyboardMarkup(
    [
-      [InlineKeyboardButton('⚡ Support', url='https://t.me/dev_gagan')],
-      [InlineKeyboardButton('📢 Updates', url='https://t.me/dev_gagan')]
+      [InlineKeyboardButton('↩ Menu', callback_data='menu#main')],
    ]
 )
 

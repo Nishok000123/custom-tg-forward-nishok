@@ -55,25 +55,28 @@ class Bot(Client):
         # ── SINGULAR BOT COMMANDS (clean menu in Telegram) ──
         try:
             await self.set_bot_commands([
-                BotCommand("start", "Open main menu"),
-                BotCommand("menu", "Open main menu"),
-                BotCommand("help", "Show help & how to use"),
-                BotCommand("forward", "Start batch forward"),
-                BotCommand("fwd", "Start batch forward"),
-                BotCommand("unequify", "Remove duplicate messages"),
-                BotCommand("settings", "Settings menu"),
-                BotCommand("status", "Show active jobs & stats"),
-                BotCommand("cancel", "Cancel running batch jobs"),
-                BotCommand("live", "Start live watcher"),
+                BotCommand("start", "Main menu"),
+                BotCommand("menu", "Main menu"),
+                BotCommand("help", "Help"),
+                BotCommand("status", "All jobs: batch · live · schedule"),
+                BotCommand("forward", "Multi source → multi target"),
+                BotCommand("fwd", "Multi source → multi target"),
+                BotCommand("live", "Live mirror"),
+                BotCommand("lives", "List live watchers"),
                 BotCommand("stoplive", "Stop live watchers"),
-                BotCommand("schedule", "Create scheduled forward"),
+                BotCommand("schedule", "Create schedule"),
                 BotCommand("listschedule", "List schedules"),
-                BotCommand("addconn", "Add named connection"),
+                BotCommand("cancelschedule", "Cancel schedule"),
+                BotCommand("save", "Save restricted post"),
+                BotCommand("batchsave", "Batch save restricted"),
+                BotCommand("addconn", "Save connection"),
                 BotCommand("listconn", "List connections"),
-                BotCommand("save", "Save restricted post by link"),
-                BotCommand("batchsave", "Batch save restricted posts"),
+                BotCommand("useconn", "Use connection"),
+                BotCommand("settings", "Settings"),
+                BotCommand("unequify", "Remove duplicates"),
+                BotCommand("cancel", "Cancel batch jobs"),
             ])
-            logging.info("Singular bot commands set successfully ✅")
+            logging.info("Bot command menu set")
         except Exception as e:
             logging.warning(f"Could not set bot commands: {e}")
 
