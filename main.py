@@ -125,6 +125,10 @@ async def api_sched_list(request):
             "sched_id": s["sched_id"],
             "from_id": s["from_id"],
             "to_id": s["to_id"],
+            "to_topic": s.get("to_topic"),
+            "force_download": bool(s.get("force_download")),
+            "from_title": s.get("from_title") or str(s["from_id"]),
+            "to_title": s.get("to_title") or str(s["to_id"]),
             "interval_label": s.get("interval_label"),
             "last_forwarded_id": s.get("last_forwarded_id", s.get("from_msg", 1) - 1),
             "running": s["sched_id"] in SCHEDULE_TASKS
@@ -139,8 +143,7 @@ async def api_sched_cancel(request):
         sched_id = body["sched_id"]
     except Exception:
         return json_response({"error": "Need sched_id"}, 400)
-    if sched_id not in SCHEDULE_TASKS:
-        return json_response({"error": "Schedule not found"}, 404)
+    # Cancel even if task not in memory (DB-only stale entry)
     await _cancel_schedule(sched_id)
     return json_response({"ok": True, "cancelled": sched_id})
 

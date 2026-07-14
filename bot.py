@@ -70,6 +70,8 @@ class Bot(Client):
                 BotCommand("listschedule", "List schedules"),
                 BotCommand("addconn", "Add named connection"),
                 BotCommand("listconn", "List connections"),
+                BotCommand("save", "Save restricted post by link"),
+                BotCommand("batchsave", "Batch save restricted posts"),
             ])
             logging.info("Singular bot commands set successfully ✅")
         except Exception as e:

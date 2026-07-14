@@ -23,21 +23,29 @@ async def run(bot, message):
     channels = await db.get_user_channels(user_id)
     if not channels:
        return await message.reply_text("please set a to channel in /settings before forwarding")
+    to_topic = None
     if len(channels) > 1:
        for channel in channels:
-          buttons.append([KeyboardButton(f"{channel['title']}")])
-          btn_data[channel['title']] = channel['chat_id']
+          label = channel['title']
+          if channel.get('topic_id'):
+             label = f"{label} (topic {channel['topic_id']})"
+          buttons.append([KeyboardButton(label)])
+          btn_data[label] = channel
        buttons.append([KeyboardButton("cancel")]) 
        _toid = await bot.ask(message.chat.id, Translation.TO_MSG.format(_bot['name'], _bot['username']), reply_markup=ReplyKeyboardMarkup(buttons, one_time_keyboard=True, resize_keyboard=True))
        if _toid.text.startswith(('/', 'cancel')):
           return await message.reply_text(Translation.CANCEL, reply_markup=ReplyKeyboardRemove())
        to_title = _toid.text
-       toid = btn_data.get(to_title)
-       if not toid:
+       ch = btn_data.get(to_title)
+       if not ch:
           return await message.reply_text("wrong channel choosen !", reply_markup=ReplyKeyboardRemove())
+       toid = ch['chat_id']
+       to_topic = ch.get('topic_id')
+       to_title = ch.get('title') or to_title
     else:
        toid = channels[0]['chat_id']
        to_title = channels[0]['title']
+       to_topic = channels[0].get('topic_id')
     fromid = await bot.ask(message.chat.id, Translation.FROM_MSG, reply_markup=ReplyKeyboardRemove())
     if fromid.text and fromid.text.startswith('/'):
         await message.reply(Translation.CANCEL)
@@ -109,15 +117,36 @@ async def run(bot, message):
     if skipno.text.startswith('/'):
         await message.reply(Translation.CANCEL)
         return
+
+    mode_ask = await bot.ask(
+        message.chat.id,
+        "<b>Transfer mode</b>\n\n"
+        "1. <code>auto</code> — copy first, download+reupload if restricted (default)\n"
+        "2. <code>download</code> — always download+reupload (best for restricted)\n\n"
+        "Send <code>auto</code> or <code>download</code>"
+    )
+    if mode_ask.text.startswith('/'):
+        await message.reply(Translation.CANCEL)
+        return
+    force_download = "download" in mode_ask.text.lower() or mode_ask.text.strip() == "2"
+
     forward_id = f"{user_id}-{skipno.id}"
     buttons = [[
         InlineKeyboardButton('Yes', callback_data=f"start_public_{forward_id}"),
         InlineKeyboardButton('No', callback_data="close_btn")
     ]]
     reply_markup = InlineKeyboardMarkup(buttons)
+    topic_note = f" topic/{to_topic}" if to_topic else ""
+    mode_note = "download" if force_download else "auto"
     await message.reply_text(
-        text=Translation.DOUBLE_CHECK.format(botname=_bot['name'], botuname=_bot['username'], from_chat=title, to_chat=to_title, skip=skipno.text),
+        text=Translation.DOUBLE_CHECK.format(
+            botname=_bot['name'], botuname=_bot['username'],
+            from_chat=title, to_chat=f"{to_title}{topic_note}", skip=skipno.text
+        ) + f"\n\n<b>Mode:</b> <code>{mode_note}</code> (restricted-safe)",
         disable_web_page_preview=True,
         reply_markup=reply_markup
     )
-    STS(forward_id).store(chat_id, toid, int(skipno.text), int(last_msg_id), continuous=continuous)
+    STS(forward_id).store(
+        chat_id, toid, int(skipno.text), int(last_msg_id),
+        continuous=continuous, to_topic=to_topic, force_download=force_download,
+    )

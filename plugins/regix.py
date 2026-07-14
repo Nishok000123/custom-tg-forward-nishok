@@ -125,14 +125,26 @@ async def pub_(bot, message):
         await stop(client, user, frwd_id)
             
 async def copy(bot, msg, m, sts):
+   """Copy with restricted fallback (download+reupload) + topic support."""
+   from .transfer import transfer_message, parse_dest
+   to_raw = sts.get('TO')
+   dest_chat, topic_id = parse_dest(to_raw)
+   # channel may store topic separately
+   topic_id = topic_id or sts.get('TO_TOPIC')
    try:
-     await bot.copy_message(
-           chat_id=sts.get('TO'),
-           from_chat_id=sts.get('FROM'),
-           message_id=msg.get("msg_id"),
-           caption=msg.get("caption"),
-           reply_markup=msg.get('button'),
-           protect_content=msg.get("protect"))
+     ok, how = await transfer_message(
+         bot, None, dest_chat,
+         from_chat_id=sts.get('FROM'),
+         message_id=msg.get("msg_id"),
+         topic_id=topic_id,
+         caption=msg.get("caption"),
+         reply_markup=msg.get('button'),
+         protect_content=msg.get("protect"),
+         force_download=bool(sts.get('force_download')),
+     )
+     if not ok:
+       print(f"Failed to transfer message {msg.get('msg_id')}: {how}")
+       sts.add('deleted')
    except FloodWait as e:
      await edit(m, 'Progressing', e.value, sts)
      await asyncio.sleep(e.value)
@@ -143,9 +155,16 @@ async def copy(bot, msg, m, sts):
      sts.add('deleted')
         
 async def forward(bot, msg, m, sts, protect):
-   try:                             
+   """Forward batch: try forward_messages, on fail per-msg restricted transfer."""
+   from .transfer import transfer_message, parse_dest
+   dest_chat, topic_id = parse_dest(sts.get('TO'))
+   topic_id = topic_id or sts.get('TO_TOPIC')
+   try:
+     if topic_id:
+       # forward_messages may not land in topic reliably — per-message transfer
+       raise RuntimeError("topic_requires_copy")
      await bot.forward_messages(
-           chat_id=sts.get('TO'),
+           chat_id=dest_chat,
            from_chat_id=sts.get('FROM'), 
            protect_content=protect,
            message_ids=msg)
@@ -155,8 +174,20 @@ async def forward(bot, msg, m, sts, protect):
      await edit(m, 'Progressing', 10, sts)
      await forward(bot, msg, m, sts, protect)
    except Exception as e:
-      print(f"Failed to forward messages {msg}: {e}")
-      sts.add('deleted')
+      print(f"forward_messages failed ({e}); restricted transfer per msg")
+      for mid in msg:
+        ok, how = await transfer_message(
+            bot, None, dest_chat,
+            from_chat_id=sts.get('FROM'),
+            message_id=mid,
+            topic_id=topic_id,
+            protect_content=protect,
+            force_download=bool(sts.get('force_download')),
+        )
+        if not ok:
+          print(f"Failed transfer {mid}: {how}")
+          sts.add('deleted')
+        await asyncio.sleep(0.3)
 
 PROGRESS = """
 📈 Percetage: {0} %
@@ -322,11 +353,20 @@ async def close(bot, update):
 
 # ─── LIVE FORWARD ────────────────────────────────────────────────────────────
 
-async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restart=False):
-    """Watches from_id for new messages and copies them to to_id (no forward tag)."""
+def format_dest_live(chat_id, topic_id=None) -> str:
+    return f"{chat_id}/{topic_id}" if topic_id else str(chat_id)
+
+
+async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restart=False, to_topic=None, force_download=False):
+    """Watches from_id; restricted transfer to to_id (optional topic)."""
+    from .transfer import transfer_message
     key = (from_id, to_id)
     last_id = 0
     flood_notified = False
+    meta = temp.LIVE_WATCHERS.get(key, {})
+    force_download = force_download or meta.get("force_download", False)
+    topic_id = to_topic if to_topic is not None else meta.get("to_topic")
+    dest_chat = to_id
 
     try:
         async for msg in client.get_chat_history(from_id, limit=1):
@@ -349,11 +389,24 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                 if key not in temp.LIVE_WATCHERS:
                     break
                 try:
-                    await client.copy_message(
-                        chat_id=to_id,
-                        from_chat_id=from_id,
-                        message_id=msg.id
+                    ok, how = await transfer_message(
+                        client, msg, dest_chat,
+                        topic_id=topic_id,
+                        uploader=notify_bot,
+                        force_download=force_download,
                     )
+                    if not ok:
+                        # restricted fail without fatal access error — log + skip
+                        err_str = str(how).lower()
+                        fatal_keywords = [
+                            "copyright", "banned", "blocked", "channel_private",
+                            "chat_write_forbidden", "user_banned_in_channel",
+                            "chat_admin_required", "forbidden", "not accessible",
+                            "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                        ]
+                        if any(k in err_str for k in fatal_keywords):
+                            raise RuntimeError(how)
+                        logger.error(f"[LiveFwd] Transfer fail msg {msg.id}: {how}")
                     last_id = max(last_id, msg.id)
                     flood_notified = False
                     await asyncio.sleep(0.5)
@@ -365,7 +418,7 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                             await notify_bot.send_message(
                                 user_id,
                                 f"⚠️ <b>Live Forward FloodWait</b>\n"
-                                f"From: <code>{from_id}</code> → <code>{to_id}</code>\n"
+                                f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n"
                                 f"Sleeping <b>{wait}s</b> due to Telegram rate limit. Will resume automatically."
                             )
                             flood_notified = True
@@ -373,12 +426,16 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                             pass
                     await asyncio.sleep(wait)
                     try:
-                        await client.copy_message(
-                            chat_id=to_id,
-                            from_chat_id=from_id,
-                            message_id=msg.id
+                        ok, how = await transfer_message(
+                            client, msg, dest_chat,
+                            topic_id=topic_id,
+                            uploader=notify_bot,
+                            force_download=force_download,
                         )
-                        last_id = max(last_id, msg.id)
+                        if ok:
+                            last_id = max(last_id, msg.id)
+                        else:
+                            logger.error(f"[LiveFwd] Retry failed msg {msg.id}: {how}")
                     except Exception as retry_err:
                         logger.error(f"[LiveFwd] Retry failed msg {msg.id}: {retry_err}")
                 except Exception as e:
@@ -395,7 +452,7 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                             await notify_bot.send_message(
                                 user_id,
                                 f"🚫 <b>Live Forward Stopped</b>\n\n"
-                                f"From: <code>{from_id}</code> → <code>{to_id}</code>\n\n"
+                                f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n\n"
                                 f"<b>Reason:</b> <code>{e}</code>\n\n"
                                 f"Channel may be blocked, copyright struck, or bot lost access.\n"
                                 f"Watcher has been removed."
@@ -416,7 +473,7 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                     await notify_bot.send_message(
                         user_id,
                         f"⚠️ <b>Live Forward FloodWait</b>\n"
-                        f"From: <code>{from_id}</code> → <code>{to_id}</code>\n"
+                        f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n"
                         f"Sleeping <b>{wait}s</b>. Will resume automatically."
                     )
                     flood_notified = True
@@ -437,7 +494,7 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                     await notify_bot.send_message(
                         user_id,
                         f"🚫 <b>Live Forward Stopped</b>\n\n"
-                        f"From: <code>{from_id}</code> → <code>{to_id}</code>\n\n"
+                        f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n\n"
                         f"<b>Reason:</b> <code>{e}</code>\n\n"
                         f"Channel may be blocked, copyright struck, or bot lost access.\n"
                         f"Watcher has been removed."
@@ -461,7 +518,10 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
     temp.LIVE_WATCHERS.pop(key, None)
     await db.remove_live_watcher(user_id, from_id, to_id)
     try:
-        await notify_bot.send_message(user_id, f"🔴 <b>Live forward stopped</b>\n<code>{from_id}</code> → <code>{to_id}</code>")
+        await notify_bot.send_message(
+            user_id,
+            f"🔴 <b>Live forward stopped</b>\n<code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>"
+        )
     except Exception:
         pass
 
@@ -477,8 +537,23 @@ async def _start_live_watcher(
     to_title=None,
     from_username=None,
     to_username=None,
+    to_topic=None,
+    force_download=False,
 ):
     """Helper to start a watcher task and register it."""
+    from .transfer import parse_dest
+    # allow target as chat/topic
+    dest_chat, parsed_topic = parse_dest(to_id)
+    if isinstance(dest_chat, int) or (isinstance(dest_chat, str) and str(dest_chat).lstrip("-").isdigit()):
+        try:
+            to_id = int(dest_chat)
+        except Exception:
+            to_id = dest_chat
+    else:
+        # resolve later if username — keep as passed int expected
+        pass
+    to_topic = to_topic if to_topic is not None else parsed_topic
+
     key = (from_id, to_id)
     if key in temp.LIVE_WATCHERS:
         return False, "already_running"
@@ -498,14 +573,17 @@ async def _start_live_watcher(
     except Exception as e:
         return False, str(e)
 
+    topic_label = f"/{to_topic}" if to_topic else ""
     temp.LIVE_WATCHERS[key] = {
         "client": client,
         "user_id": user_id,
         "conn_name": conn_name or "default",
         "from_title": from_title or str(from_id),
-        "to_title": to_title or str(to_id),
+        "to_title": (to_title or str(to_id)) + topic_label,
         "from_username": from_username,
         "to_username": to_username,
+        "to_topic": to_topic,
+        "force_download": force_download,
     }
     await db.save_live_watcher(
         user_id, from_id, to_id,
@@ -514,8 +592,15 @@ async def _start_live_watcher(
         to_title=to_title,
         from_username=from_username,
         to_username=to_username,
+        to_topic=to_topic,
+        force_download=force_download,
     )
-    asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot, auto_restart=True))
+    asyncio.create_task(
+        _live_watcher(
+            client, from_id, to_id, user_id, bot,
+            auto_restart=True, to_topic=to_topic, force_download=force_download,
+        )
+    )
     return True, "ok"
 
 
@@ -525,9 +610,15 @@ def _live_label(fid, tid, meta: dict = None) -> str:
     tt = meta.get("to_title") or str(tid)
     fu = meta.get("from_username")
     tu = meta.get("to_username")
+    topic = meta.get("to_topic")
+    mode = "download" if meta.get("force_download") else "auto"
     fpart = f"{ft}" + (f" (@{fu})" if fu else "")
     tpart = f"{tt}" + (f" (@{tu})" if tu else "")
-    return f"{fpart} → {tpart}\n<code>{fid}</code> → <code>{tid}</code>"
+    topic_s = f"/{topic}" if topic else ""
+    return (
+        f"{fpart} → {tpart}{topic_s}\n"
+        f"<code>{fid}</code> → <code>{tid}{topic_s}</code> · mode <code>{mode}</code>"
+    )
 
 
 @Client.on_message(filters.private & filters.command("live"))
@@ -567,14 +658,30 @@ async def live_forward_setup(bot, message):
             "• <code>https://t.me/mychannel</code>\n\n"
             "Example:\n"
             "<code>/live @sourcechannel @targetchannel</code>\n"
-            "<code>/live @source -1009876543210 myconn</code>"
+            "<code>/live @source -1009876543210/42 myconn</code>\n"
+            "Topic target: <code>-100CHAT/TOPIC_ID</code>\n"
+            "Optional last arg: <code>download</code> force restricted mode"
         )
 
     source_raw = args[1]
     target_raw = args[2]
-    conn_name = args[3].strip().lower() if len(args) >= 4 else None
+    # optional conn and/or download flag
+    rest = args[3].strip().lower() if len(args) >= 4 else ""
+    conn_name = None
+    force_download = False
+    if rest:
+        parts = rest.split()
+        for p in parts:
+            if p in ("download", "dl", "force"):
+                force_download = True
+            else:
+                conn_name = p
 
     status = await message.reply("⏳ Resolving chats…")
+
+    from .transfer import parse_dest
+    dest_chat_ref, to_topic = parse_dest(target_raw)
+    resolve_target = dest_chat_ref if dest_chat_ref is not None else target_raw
 
     client, err = await get_client_for_user(user_id, conn_name)
     if not client:
@@ -588,7 +695,7 @@ async def live_forward_setup(bot, message):
         if not from_chat:
             return await status.edit(f"❌ <b>Source:</b> {from_err}")
 
-        to_chat, to_err = await resolve_chat(client, target_raw)
+        to_chat, to_err = await resolve_chat(client, resolve_target)
         if not to_chat:
             return await status.edit(f"❌ <b>Target:</b> {to_err}")
 
@@ -618,6 +725,7 @@ async def live_forward_setup(bot, message):
             PENDING_LIVE_META[user_id] = {
                 "from_title": from_title, "to_title": to_title,
                 "from_username": from_user, "to_username": to_user,
+                "to_topic": to_topic, "force_download": force_download,
             }
             return await status.edit(
                 f"<b>Select connection for live forward:</b>\n\n"
@@ -633,6 +741,8 @@ async def live_forward_setup(bot, message):
         to_title=to_title,
         from_username=from_user,
         to_username=to_user,
+        to_topic=to_topic,
+        force_download=force_download,
     )
     if not ok:
         if reason == "already_running":
@@ -645,11 +755,14 @@ async def live_forward_setup(bot, message):
             return await status.edit(f"Failed to start: <code>{reason}</code>")
 
     conn_label = f"<code>{conn_name}</code>" if conn_name else "active connection"
+    topic_note = f" · topic <code>{to_topic}</code>" if to_topic else ""
+    mode_note = "download" if force_download else "auto"
     await status.edit(
         f"✅ <b>Live forward started</b>\n\n"
         f"From: {format_chat_label(title=from_title, username=from_user, chat_id=from_id)}\n"
-        f"To: {format_chat_label(title=to_title, username=to_user, chat_id=to_id)}\n"
-        f"Connection: {conn_label}\n\n"
+        f"To: {format_chat_label(title=to_title, username=to_user, chat_id=to_id)}{topic_note}\n"
+        f"Connection: {conn_label}\n"
+        f"Mode: <code>{mode_note}</code> (restricted-safe)\n\n"
         f"No forward tag. Auto-restarts on crash.\n"
         f"Use /lives or /stoplive to manage. You can start multiple lives."
     )
@@ -678,7 +791,7 @@ async def cancel_pending_live(bot, message):
     "start", "fwd", "forward", "settings", "reset", "status",
     "live", "stoplive", "lives", "cancel", "addconn", "listconn", "useconn",
     "delconn", "schedule", "listschedule", "cancelschedule", "help",
-    "broadcast", "resetall", "unequify"
+    "broadcast", "resetall", "unequify", "save", "batchsave", "savelink", "cancelsave"
 ]))
 async def live_guided_flow(bot, message: Message):
     """Guided /live multi-step conversation."""
@@ -713,22 +826,47 @@ async def live_guided_flow(bot, message: Message):
             state["step"] = "target"
             return await message.reply(
                 f"✅ Source: {format_chat_label(chat)}\n\n"
-                f"<b>Step 2/2:</b> Send the <b>TARGET</b> chat\n"
-                f"(username / ID / link / forward)\n\n"
+                f"<b>Step 2/3:</b> Send the <b>TARGET</b> chat\n"
+                f"(username / ID / link / forward)\n"
+                f"Forum topic: <code>-100CHAT/TOPIC_ID</code>\n\n"
                 f"/cancel — cancel"
             )
 
         if step == "target":
-            chat, e = await resolve_chat(client, message)
+            from .transfer import parse_dest
+            to_topic = None
+            resolve_q = message
+            if message.text:
+                dest_ref, to_topic = parse_dest(message.text.strip())
+                if dest_ref is not None and to_topic is not None:
+                    resolve_q = dest_ref
+            chat, e = await resolve_chat(client, resolve_q)
             if not chat:
                 return await message.reply(f"❌ {e}\n\nTry again or /cancel")
             state["to_id"] = chat.id
             state["to_title"] = chat.title or getattr(chat, "first_name", str(chat.id))
             state["to_username"] = chat.username
+            state["to_topic"] = to_topic
+            state["step"] = "mode"
+            topic_note = f" · topic <code>{to_topic}</code>" if to_topic else ""
+            return await message.reply(
+                f"✅ Target: {format_chat_label(chat)}{topic_note}\n\n"
+                f"<b>Step 3/3:</b> Transfer mode\n"
+                f"• <code>auto</code> — copy then download if restricted\n"
+                f"• <code>download</code> — always download+reupload\n\n"
+                f"Send <code>auto</code> or <code>download</code>"
+            )
+
+        if step == "mode":
+            text = (message.text or "").strip().lower()
+            if text not in ("auto", "download", "1", "2"):
+                return await message.reply("Send <code>auto</code> or <code>download</code>")
+            force_download = text in ("download", "2")
             PENDING_LIVE.pop(user_id, None)
 
             from_id = state["from_id"]
             to_id = state["to_id"]
+            to_topic = state.get("to_topic")
 
             from plugins.connections import get_conn_for
             live_conns = await get_conn_for(user_id, "live")
@@ -744,6 +882,7 @@ async def live_guided_flow(bot, message: Message):
                 PENDING_LIVE_META[user_id] = {
                     "from_title": state["from_title"], "to_title": state["to_title"],
                     "from_username": state.get("from_username"), "to_username": state.get("to_username"),
+                    "to_topic": to_topic, "force_download": force_download,
                 }
                 return await message.reply(
                     f"<b>Select connection:</b>\n\n"
@@ -758,13 +897,18 @@ async def live_guided_flow(bot, message: Message):
                 to_title=state["to_title"],
                 from_username=state.get("from_username"),
                 to_username=state.get("to_username"),
+                to_topic=to_topic,
+                force_download=force_download,
             )
             if not ok:
                 return await message.reply(f"Failed: <code>{reason}</code>")
+            mode_note = "download" if force_download else "auto"
+            topic_note = f" · topic <code>{to_topic}</code>" if to_topic else ""
             return await message.reply(
                 f"✅ <b>Live forward started</b>\n\n"
                 f"From: {format_chat_label(title=state['from_title'], username=state.get('from_username'), chat_id=from_id)}\n"
-                f"To: {format_chat_label(title=state['to_title'], username=state.get('to_username'), chat_id=to_id)}\n\n"
+                f"To: {format_chat_label(title=state['to_title'], username=state.get('to_username'), chat_id=to_id)}{topic_note}\n"
+                f"Mode: <code>{mode_note}</code>\n\n"
                 f"Use /lives to manage multiple lives."
             )
     finally:
@@ -791,15 +935,20 @@ async def live_conn_picker(bot, query):
         to_title=meta.get("to_title"),
         from_username=meta.get("from_username"),
         to_username=meta.get("to_username"),
+        to_topic=meta.get("to_topic"),
+        force_download=bool(meta.get("force_download")),
     )
     if not ok:
         return await query.answer(f"Failed: {reason}", show_alert=True)
     conn_label = conn_name or "active"
+    mode_note = "download" if meta.get("force_download") else "auto"
+    topic_note = f" · topic <code>{meta.get('to_topic')}</code>" if meta.get("to_topic") else ""
     await query.message.edit(
         f"✅ <b>Live forward started</b>\n"
         f"From: {format_chat_label(title=meta.get('from_title'), username=meta.get('from_username'), chat_id=int(from_id))}\n"
-        f"To: {format_chat_label(title=meta.get('to_title'), username=meta.get('to_username'), chat_id=int(to_id))}\n"
-        f"Connection: <code>{conn_label}</code>"
+        f"To: {format_chat_label(title=meta.get('to_title'), username=meta.get('to_username'), chat_id=int(to_id))}{topic_note}\n"
+        f"Connection: <code>{conn_label}</code>\n"
+        f"Mode: <code>{mode_note}</code>"
     )
 
 
@@ -968,6 +1117,8 @@ async def restore_live_watchers(bot):
                 continue
             try:
                 client = await start_clone_bot(CLIENT.client(_bot_data))
+                to_topic = w.get("to_topic")
+                force_download = bool(w.get("force_download"))
                 temp.LIVE_WATCHERS[key] = {
                     "client": client,
                     "user_id": user_id,
@@ -976,11 +1127,18 @@ async def restore_live_watchers(bot):
                     "to_title": w.get("to_title") or str(to_id),
                     "from_username": w.get("from_username"),
                     "to_username": w.get("to_username"),
+                    "to_topic": to_topic,
+                    "force_download": force_download,
                 }
-                asyncio.create_task(_live_watcher(client, from_id, to_id, user_id, bot, auto_restart=True))
+                asyncio.create_task(
+                    _live_watcher(
+                        client, from_id, to_id, user_id, bot,
+                        auto_restart=True, to_topic=to_topic, force_download=force_download,
+                    )
+                )
                 count += 1
             except Exception as e:
-                logger.error(f"[AutoRestart] Failed to restore watcher {from_id}→{to_id}: {e}")
+                logger.error(f"[AutoRestart] Failed to restore watcher {from_id}->{to_id}: {e}")
         if count:
             logger.info(f"[AutoRestart] Restored {count} live watcher(s) from DB.")
     except Exception as e:

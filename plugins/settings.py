@@ -84,7 +84,8 @@ async def settings_query(bot, query):
              "• Forward a message from the target chat\n"
              "• <code>@username</code>\n"
              "• <code>https://t.me/channel</code>\n"
-             "• Numeric ID <code>-100...</code>\n\n"
+             "• Numeric ID <code>-100...</code>\n"
+             "• Forum topic: <code>-100CHAT_ID/TOPIC_ID</code>\n\n"
              "/cancel — cancel this process"
          )
          chat_msg = await bot.listen(chat_id=user_id, timeout=300)
@@ -97,14 +98,24 @@ async def settings_query(bot, query):
              )
 
          from .utils import resolve_chat, format_chat_label, get_client_for_user
+         from .transfer import parse_dest
          client, err = await get_client_for_user(user_id, None)
          used_main_bot = False
          if not client:
              client = bot
              used_main_bot = True
 
+         topic_id = None
          try:
-             chat, e = await resolve_chat(client, chat_msg)
+             # Parse topic from "chat/topic" text first
+             if chat_msg.text and not chat_msg.forward_from_chat:
+                 dest_chat, topic_id = parse_dest(chat_msg.text.strip())
+                 if dest_chat is not None and topic_id is not None:
+                     chat, e = await resolve_chat(client, dest_chat)
+                 else:
+                     chat, e = await resolve_chat(client, chat_msg)
+             else:
+                 chat, e = await resolve_chat(client, chat_msg)
              if not chat:
                  await chat_msg.delete()
                  return await text.edit_text(
@@ -113,6 +124,8 @@ async def settings_query(bot, query):
                  )
              chat_id = chat.id
              title = chat.title or getattr(chat, "first_name", str(chat_id))
+             if topic_id:
+                 title = f"{title} · topic {topic_id}"
              username = chat.username
              username_disp = f"@{username}" if username else "private"
          finally:
@@ -122,12 +135,14 @@ async def settings_query(bot, query):
                  except Exception:
                      pass
 
-         added = await db.add_channel(user_id, chat_id, title, username_disp)
+         added = await db.add_channel(user_id, chat_id, title, username_disp, topic_id=topic_id)
          await chat_msg.delete()
+         topic_note = f"\nTopic: <code>{topic_id}</code>" if topic_id else ""
          await text.edit_text(
              (
                  f"✅ <b>Successfully added</b>\n\n"
                  f"{format_chat_label(title=title, username=username, chat_id=chat_id)}"
+                 f"{topic_note}"
              ) if added else "<b>This channel already added</b>",
              reply_markup=InlineKeyboardMarkup(buttons)
          )

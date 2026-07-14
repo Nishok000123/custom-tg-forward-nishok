@@ -420,9 +420,11 @@ async function loadSchedules() {
     <div class="schedule-item">
       <div>
         <div class="sched-id"># ${s.sched_id}</div>
-        <div class="sched-route">${s.from_id} → ${s.to_id}</div>
+        <div class="sched-route"><b>${s.from_title || s.from_id}</b> → <b>${s.to_title || s.to_id}${s.to_topic ? '/'+s.to_topic : ''}</b></div>
         <div class="sched-meta">
+          <span style="color:var(--muted);font-size:10px">${s.from_id} → ${s.to_id}${s.to_topic ? '/'+s.to_topic : ''}</span>
           <span>Every <b style="color:var(--yellow)">${s.interval_label}</b></span>
+          <span>Mode: <b style="color:var(--text)">${s.force_download ? 'download' : 'auto'}</b></span>
           <span>Last msg: <b style="color:var(--text)">${s.last_forwarded_id}</b></span>
           <span class="tag ${s.running ? 'tag-ok' : 'tag-dead'}">${s.running ? '● RUNNING' : '● STOPPED'}</span>
         </div>

@@ -134,11 +134,21 @@ class Database:
        channel = await self.chl.find_one({"user_id": int(user_id), "chat_id": int(chat_id)})
        return bool(channel)
     
-    async def add_channel(self, user_id: int, chat_id: int, title, username):
+    async def add_channel(self, user_id: int, chat_id: int, title, username, topic_id: int = None):
        channel = await self.in_channel(user_id, chat_id)
        if channel:
+         # allow updating topic on existing channel
+         if topic_id is not None:
+            await self.chl.update_one(
+               {"user_id": int(user_id), "chat_id": int(chat_id)},
+               {"$set": {"topic_id": topic_id, "title": title, "username": username}}
+            )
+            return True
          return False
-       return await self.chl.insert_one({"user_id": user_id, "chat_id": chat_id, "title": title, "username": username})
+       return await self.chl.insert_one({
+          "user_id": user_id, "chat_id": chat_id, "title": title,
+          "username": username, "topic_id": topic_id
+       })
     
     async def remove_channel(self, user_id: int, chat_id: int):
        channel = await self.in_channel(user_id, chat_id )
@@ -214,6 +224,8 @@ class Database:
         to_title: str = None,
         from_username: str = None,
         to_username: str = None,
+        to_topic: int = None,
+        force_download: bool = False,
     ):
         key = {"user_id": user_id, "from_id": from_id, "to_id": to_id}
         data = {
@@ -223,6 +235,8 @@ class Database:
             "to_title": to_title or str(to_id),
             "from_username": from_username,
             "to_username": to_username,
+            "to_topic": to_topic,
+            "force_download": force_download,
         }
         await self.live.update_one(key, {"$set": data}, upsert=True)
 

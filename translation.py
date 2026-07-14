@@ -23,8 +23,20 @@ Tap buttons below or type /help.
 • /cancel – Cancel batch jobs
 
 <b>🚀 Forward</b>
-• /forward or /fwd – Start batch forward
+• /forward or /fwd – Batch forward (auto/download restricted modes)
 • /unequify – Delete duplicate messages
+• /live /stoplive /lives – Live mirror (restricted-safe + topic targets)
+• /schedule /listschedule – Timed forward (name ID + auto/download mode)
+• Target topic: <code>-100CHAT/TOPIC_ID</code> in settings / schedule / live
+
+<b>💾 Save Restricted</b>
+• /save – Save one post by t.me link (download+reupload)
+• /batchsave – Save a range of restricted posts
+• /cancelsave – Stop save job
+(Private/restricted needs userbot session in /settings)
+
+<b>🔌 Connections</b>
+• /addconn /listconn /useconn – Named bot/session profiles
 
 <b>⚙️ Settings</b>
 • /settings – Bots, channels, caption, filters, button, database
