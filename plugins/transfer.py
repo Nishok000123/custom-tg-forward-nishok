@@ -13,6 +13,17 @@ from pyrogram.errors import FloodWait
 
 logger = logging.getLogger(__name__)
 
+
+def _has_real_media(msg) -> bool:
+    """True only if there is an actual file to download (photo/video/doc/…).
+    Link previews set msg.media but have nothing downloadable."""
+    if msg is None:
+        return False
+    return bool(
+        msg.photo or msg.video or msg.animation or msg.audio or msg.voice
+        or msg.video_note or msg.sticker or msg.document
+    )
+
 # -100123/45  or  -100123  or  @user/45
 _DEST_RE = re.compile(
     r"^(?P<chat>-?\d+|@?[a-zA-Z][\w\d_]{2,})(?:/(?P<topic>\d+))?$"
@@ -215,7 +226,7 @@ async def transfer_message(
             except Exception:
                 pass
         except Exception as e:
-            logger.debug(f"copy failed msg {mid}: {e}")
+            logger.info(f"copy failed msg {mid}: {e} — falling back to download")
 
     # Need full message object for download path
     if msg is None and mid is not None and from_chat is not None:
@@ -230,7 +241,7 @@ async def transfer_message(
         return False, "no message"
 
     # text only
-    if msg.text and not msg.media:
+    if (msg.text or msg.caption) and not _has_real_media(msg):
         try:
             await uploader.send_message(
                 dest_chat,
@@ -249,7 +260,31 @@ async def transfer_message(
             except Exception as e2:
                 return False, f"{e} | {e2}"
 
-    if not msg.media:
+    if not _has_real_media(msg):
+        body = None
+        if msg.text:
+            body = msg.text.html if hasattr(msg.text, "html") else msg.text
+        elif msg.caption:
+            body = msg.caption.html if hasattr(msg.caption, "html") else msg.caption
+        if body:
+            # link-preview / text-only post: send as text (keep the preview)
+            try:
+                preview = not (msg.web_preview or msg.link_preview)
+            except AttributeError:
+                preview = False
+            for sender in (uploader, client) if uploader is not client else (client,):
+                try:
+                    await sender.send_message(
+                        dest_chat, body, disable_web_page_preview=not preview,
+                        reply_markup=reply_markup, protect_content=protect_content,
+                        **thread_kw,
+                    )
+                    return True, "text"
+                except FloodWait as e:
+                    await asyncio.sleep(e.value)
+                except Exception:
+                    continue
+            return False, "send text failed"
         # non-media non-text (service etc.)
         try:
             await client.copy_message(
@@ -266,10 +301,20 @@ async def transfer_message(
     tmpdir = tempfile.mkdtemp(prefix="xfer_")
     path = None
     try:
-        await _status("⬇️ Downloading restricted…")
-        path = await client.download_media(msg, file_name=os.path.join(tmpdir, "file"))
+        for attempt in range(3):
+            try:
+                await _status("⬇️ Downloading restricted…")
+                path = await client.download_media(msg, file_name=os.path.join(tmpdir, "file"))
+                break
+            except FloodWait as e:
+                await asyncio.sleep(e.value)
+                if attempt == 2:
+                    return False, f"FloodWait {e.value}s (download)"
+            except Exception as e:
+                logger.error(f"download failed msg {getattr(msg, 'id', '?')}: {e}")
+                return False, f"download failed: {e}"
         if not path or not os.path.exists(path):
-            return False, "download failed"
+            return False, "download failed (no file)"
 
         await _status("⬆️ Uploading…")
         try:
@@ -292,11 +337,12 @@ async def transfer_message(
                     message_thread_id=topic_id,
                 )
                 return True, "userbot-upload"
+            except FloodWait as e:
+                await asyncio.sleep(e.value)
+                return False, f"FloodWait {e.value}s (upload)"
             except Exception as e2:
+                logger.error(f"upload failed msg {getattr(msg, 'id', '?')}: {e} | {e2}")
                 return False, f"{e} | {e2}"
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        return False, f"FloodWait {e.value}s"
     except Exception as e:
         return False, str(e)
     finally:

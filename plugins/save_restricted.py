@@ -165,7 +165,11 @@ async def save_one(bot: Client, user_id: int, link: str, status: Message = None)
                 f"To: <b>{dest_name}</b>"
             )
             return True, how
-        await st.edit_text(f"❌ Save failed: <code>{how}</code>")
+        logger.error(f"[save] user {user_id} link {link}: {how}")
+        hint = ""
+        if "download failed" in str(how).lower():
+            hint = "\n\n💡 The userbot session can't download this file. Make sure the session account has joined the source channel."
+        await st.edit_text(f"❌ Save failed: <code>{how}</code>{hint}")
         return False, how
     finally:
         try:
