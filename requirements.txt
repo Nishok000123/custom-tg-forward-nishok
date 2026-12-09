@@ -13,3 +13,4 @@ speedtest-cli
 pymongo
 aiohttp
 cryptography
+yt-dlp

@@ -76,6 +76,9 @@ class Bot(Client):
                 BotCommand("settings", "Settings"),
                 BotCommand("unequify", "Remove duplicates"),
                 BotCommand("cancel", "Cancel batch jobs"),
+                BotCommand("dl", "Download magnet / torrent / link"),
+                BotCommand("dlq", "Download queue"),
+                BotCommand("dlcancel", "Cancel a download"),
             ])
             logging.info("Bot command menu set")
         except Exception as e:
