@@ -510,11 +510,8 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                     latest_id = msg.id
 
                 if resume_from > latest_id:
-                    await bot.send_message(
-                        user_id,
-                        f"📅 <b>Schedule</b> {_sched_label(data)} — No new messages. "
-                        f"Next check in <b>{data['interval_label']}</b>"
-                    )
+                    # Nothing new: stay quiet (a DM every interval is spam).
+                    logger.info(f"[Schedule {sched_id}] No new messages.")
                 else:
                     from .transfer import transfer_message
                     force_dl = bool(data.get("force_download"))
@@ -598,13 +595,16 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                             logger.error(f"[Schedule {sched_id}] msg {msg_id} error: {e}")
                             failed += 1
 
-                    await bot.send_message(
-                        user_id,
-                        f"✅ <b>Schedule Run Complete</b> {_sched_label(data)}\n"
-                        f"Forwarded: {forwarded} | Failed: {failed}\n"
-                        f"Last msg ID: <code>{latest_id}</code>\n"
-                        f"Next run in: <b>{data['interval_label']}</b>"
-                    )
+                    if forwarded or failed:
+                        await bot.send_message(
+                            user_id,
+                            f"✅ <b>Schedule Run Complete</b> {_sched_label(data)}\n"
+                            f"Forwarded: {forwarded} | Failed: {failed}\n"
+                            f"Last msg ID: <code>{latest_id}</code>\n"
+                            f"Next run in: <b>{data['interval_label']}</b>"
+                        )
+                    else:
+                        logger.info(f"[Schedule {sched_id}] Run finished, nothing to send.")
 
             except FloodWait as e:
                 await asyncio.sleep(e.value)
@@ -721,14 +721,26 @@ async def restore_schedules(bot):
     try:
         scheds = await db.get_all_schedules()
         count = 0
+        idx = 0
         async for s in scheds:
             sched_id = s["sched_id"]
             user_id = s["user_id"]
             if sched_id in SCHEDULE_TASKS:
                 continue
-            task = asyncio.create_task(_run_schedule(bot, user_id, sched_id, s))
+
+            # Start one schedule at a time. Ten userbot clients connecting at
+            # once on the same session earns a FloodWait and can knock the
+            # live watchers' connections over.
+            async def _boot(uid=user_id, sid=sched_id, data=s, delay=idx * 5):
+                if delay:
+                    await asyncio.sleep(delay)
+                if sid in SCHEDULE_TASKS:
+                    await _run_schedule(bot, uid, sid, data)
+
+            task = asyncio.create_task(_boot())
             SCHEDULE_TASKS[sched_id] = task
             count += 1
+            idx += 1
         if count:
             logger.info(f"[AutoRestart] Restored {count} schedule(s) from DB.")
     except Exception as e:
