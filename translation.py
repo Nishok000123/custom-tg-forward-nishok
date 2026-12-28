@@ -13,6 +13,7 @@ All in one place. Clean & fast."""
 
 <b>Core</b>
 • /menu — main panel
+• /tasks — manage running tasks + per-task filters
 • /status — all active jobs
 • /cancel — stop batch jobs
 
@@ -20,7 +21,6 @@ All in one place. Clean & fast."""
 • /forward · /fwd — multi source → multi target
 • /live · /lives · /stoplive
 • /schedule · /listschedule · /cancelschedule
-• /unequify — remove duplicates
 
 <b>Save restricted</b>
 • /save · /batchsave · /cancelsave

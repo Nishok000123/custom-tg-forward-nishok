@@ -26,11 +26,11 @@ def get_main_menu():
         ],
         [
             InlineKeyboardButton("📊 Status", callback_data="menu#status"),
-            InlineKeyboardButton("🧹 Unequify", callback_data="menu#unequify"),
+            InlineKeyboardButton("📜 Help", callback_data="menu#help"),
         ],
         [
-            InlineKeyboardButton("📜 Help", callback_data="menu#help"),
             InlineKeyboardButton("ℹ️ About", callback_data="menu#about"),
+            InlineKeyboardButton("📋 My tasks", callback_data="tk#h"),
         ],
         [
             InlineKeyboardButton("⏹ Cancel batches", callback_data="menu#cancel"),
@@ -287,14 +287,6 @@ async def menu_router(bot, query):
             "• <code>/useconn name</code>\n"
             "• <code>/delconn name</code>\n\n"
             "Save multiple bot/userbot sessions.",
-            reply_markup=get_back_to_menu(),
-        )
-
-    elif data == "unequify":
-        await query.message.edit_text(
-            "<b>✦ Unequify</b>\n\n"
-            "Remove duplicate messages.\n"
-            "Send <code>/unequify</code> and follow steps.",
             reply_markup=get_back_to_menu(),
         )
 

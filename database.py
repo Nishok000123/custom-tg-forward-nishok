@@ -1,6 +1,7 @@
 from os import environ 
 from config import Config
 import motor.motor_asyncio
+from secret_box import seal, rotate, SECRET_FIELDS
 from pymongo import MongoClient
 
 async def mongodb_version():
@@ -112,16 +113,36 @@ class Database:
         }
         user = await self.col.find_one({'id':int(id)})
         if user:
-            return user.get('configs', default)
+            # merge with defaults so configs saved by older versions never miss keys
+            stored = user.get('configs') or {}
+            merged = {**default, **stored}
+            merged['filters'] = {**default['filters'], **(stored.get('filters') or {})}
+            return merged
         return default 
        
     async def add_bot(self, datas):
        if not await self.is_bot_exist(datas['user_id']):
-          await self.bot.insert_one(datas)
+          await self.bot.insert_one(seal(datas))
     
     async def remove_bot(self, user_id):
        await self.bot.delete_many({'user_id': int(user_id)})
       
+    async def migrate_secrets(self) -> int:
+        """Encrypt legacy plaintext sessions/tokens (and re-key old ones). Returns count."""
+        changed = 0
+        async for doc in self.bot.find({}):
+            upd = {f: rotate(doc[f]) for f in SECRET_FIELDS if doc.get(f) and rotate(doc[f]) != doc[f]}
+            if upd:
+                await self.bot.update_one({"_id": doc["_id"]}, {"$set": upd})
+                changed += 1
+        async for doc in self.conn.find({}):
+            bd = doc.get("bot_data") or {}
+            upd = {f"bot_data.{f}": rotate(bd[f]) for f in SECRET_FIELDS if bd.get(f) and rotate(bd[f]) != bd[f]}
+            if upd:
+                await self.conn.update_one({"_id": doc["_id"]}, {"$set": upd})
+                changed += 1
+        return changed
+
     async def get_bot(self, user_id: int):
        bot = await self.bot.find_one({'user_id': user_id})
        return bot if bot else None
@@ -185,7 +206,7 @@ class Database:
     async def save_connection(self, user_id: int, name: str, bot_data: dict, conn_type: str = "all"):
         await self.conn.update_one(
             {"user_id": user_id, "name": name},
-            {"$set": {"user_id": user_id, "name": name, "bot_data": bot_data, "conn_type": conn_type}},
+            {"$set": {"user_id": user_id, "name": name, "bot_data": seal(bot_data), "conn_type": conn_type}},
             upsert=True
         )
 
@@ -226,6 +247,8 @@ class Database:
         to_username: str = None,
         to_topic: int = None,
         force_download: bool = False,
+        task_filters: dict = None,
+        last_id: int = None,
     ):
         key = {"user_id": user_id, "from_id": from_id, "to_id": to_id}
         data = {
@@ -238,7 +261,18 @@ class Database:
             "to_topic": to_topic,
             "force_download": force_download,
         }
+        if task_filters is not None:
+            data["task_filters"] = task_filters
+        if last_id is not None:
+            data["last_id"] = last_id
         await self.live.update_one(key, {"$set": data}, upsert=True)
+
+    async def save_live_progress(self, user_id: int, from_id: int, to_id: int, last_id: int):
+        """Cheap progress write so a restart resumes instead of skipping."""
+        await self.live.update_one(
+            {"user_id": user_id, "from_id": from_id, "to_id": to_id},
+            {"$set": {"last_id": last_id}},
+        )
 
     async def remove_live_watcher(self, user_id: int, from_id: int, to_id: int):
         await self.live.delete_many({"user_id": user_id, "from_id": from_id, "to_id": to_id})

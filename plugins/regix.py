@@ -3,10 +3,12 @@ import sys
 import math
 import time
 import asyncio 
+import html
 import logging
 from .utils import STS, resolve_chat, format_chat_label, get_client_for_user
-from database import db 
-from .test import CLIENT , start_clone_bot
+from database import db
+from .test import CLIENT , start_clone_bot, parse_buttons
+from .engine import build_task_filters, normalize, should_forward, render_caption, build_output, summarize_filters
 from config import Config, temp
 from translation import Translation
 from pyrogram import Client, filters 
@@ -45,13 +47,21 @@ async def pub_(bot, message):
                 show_alert=True,
             )
     m = await msg_edit(message.message, "<code>Verifying…</code>")
-    _bot, caption, forward_tag, data, protect, button = await sts.get_data(user)
+    _bot = await db.get_bot(user)
     if not _bot:
       return await msg_edit(m, "<code>No bot/session. Use /settings first.</code>", wait=True)
+    # Per-forward filters: snapshot taken when the forward was created (/fwd).
+    # Older jobs without a snapshot fall back to the user's current /settings.
+    tf = sts.get("TASK_FILTERS") or build_task_filters(await db.get_configs(user))
+    tf = normalize(tf)
+    forward_tag = tf["forward_tag"]
+    protect = tf["protect"] or None
+    button = (parse_buttons(tf["button"]) or None) if tf["button"] else None
     try:
       client = await start_clone_bot(CLIENT.client(_bot))
-    except Exception as e:  
-      return await m.edit(e)
+    except Exception as e:
+      logger.exception("start client failed")
+      return await msg_edit(m, f"<b>Could not start session:</b> <code>{html.escape(str(e))[:300]}</code>", wait=True)
     await msg_edit(m, "<code>Starting…</code>")
     temp.forwardings += 1
     await db.add_frwd(user)
@@ -132,6 +142,7 @@ async def pub_(bot, message):
                     continue
 
                 MSG = []
+                seen = set()  # duplicate tracking for this source → target pair
                 logger.info(f"Forward {from_id} → {to_id} limit={limit} skip={sts.get('skip')}")
                 async for message in client.iter_messages(
                     client,
@@ -146,14 +157,14 @@ async def pub_(bot, message):
                         await edit(m, "Progressing", 10, sts)
                     pling += 1
                     sts.add("fetched")
-                    if message == "DUPLICATE":
-                        sts.add("duplicate")
-                        continue
-                    elif message == "FILTERED":
-                        sts.add("filtered")
-                        continue
-                    if getattr(message, "empty", False) or getattr(message, "service", False):
-                        sts.add("deleted")
+                    ok, why = should_forward(message, tf, seen)
+                    if not ok:
+                        if why == "duplicate":
+                            sts.add("duplicate")
+                        elif why == "empty":
+                            sts.add("deleted")
+                        else:
+                            sts.add("filtered")
                         continue
                     if forward_tag:
                         MSG.append(message.id)
@@ -165,8 +176,9 @@ async def pub_(bot, message):
                             await asyncio.sleep(1)
                             MSG = []
                     else:
-                        new_caption = custom_caption(message, caption)
+                        new_caption = build_output(message, tf)
                         details = {
+                            "msg_obj": message,
                             "msg_id": message.id,
                             "media": media(message),
                             "caption": new_caption,
@@ -202,7 +214,7 @@ async def copy(bot, msg, m, sts):
    topic_id = topic_id or sts.get('TO_TOPIC')
    try:
      ok, how = await transfer_message(
-         bot, None, dest_chat,
+         bot, msg.get("msg_obj"), dest_chat,
          from_chat_id=sts.get('FROM'),
          message_id=msg.get("msg_id"),
          topic_id=topic_id,
@@ -409,7 +421,7 @@ async def status_msg(bot, msg):
     _, status, est_time, percentage, frwd_id = msg.data.split("#")
     sts = STS(frwd_id)
     if not sts.verify():
-       fetched, forwarded, remaining = 0
+       fetched, forwarded, remaining = 0, 0, 0
     else:
        fetched, forwarded = sts.get('fetched'), sts.get('total_files')
        remaining = fetched - forwarded 
@@ -429,7 +441,25 @@ def format_dest_live(chat_id, topic_id=None) -> str:
     return f"{chat_id}/{topic_id}" if topic_id else str(chat_id)
 
 
-async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restart=False, to_topic=None, force_download=False):
+async def _live_trouble_notify(bot, user_id, meta, from_id, dest_chat, topic_id, detail):
+    """Tell the owner about live-forward problems, at most once per 10 minutes."""
+    now = time.time()
+    if now - meta.get("_last_trouble", 0) < 600:
+        return
+    meta["_last_trouble"] = now
+    try:
+        await bot.send_message(
+            user_id,
+            f"⚠️ <b>Live forward problem</b>\n"
+            f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n"
+            f"<code>{str(detail)[:300]}</code>\n\n"
+            f"Watcher keeps running; new messages will still be forwarded."
+        )
+    except Exception:
+        pass
+
+
+async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restart=False, to_topic=None, force_download=False, start_id=None):
     """Watches from_id; restricted transfer to to_id (optional topic)."""
     from .transfer import transfer_message
     key = (from_id, to_id)
@@ -439,18 +469,41 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
     force_download = force_download or meta.get("force_download", False)
     topic_id = to_topic if to_topic is not None else meta.get("to_topic")
     dest_chat = to_id
+    # This watcher's own filters (snapshot from when it was created).
+    tf = meta.get("task_filters")
+    if not tf:
+        tf = build_task_filters(await db.get_configs(user_id))
+    tf = normalize(tf)
+    if key in temp.LIVE_WATCHERS:
+        # share the same dict with /filters editor so edits apply live
+        temp.LIVE_WATCHERS[key]["task_filters"] = tf
+    seen = set()
+    live_markup = (parse_buttons(tf["button"]) or None) if tf["button"] else None
 
+    # Resume from the last forwarded message after a restart; on a fresh start
+    # jump to the newest message so we never flood the target with old posts.
     try:
-        async for msg in client.get_chat_history(from_id, limit=1):
-            last_id = msg.id
+        if start_id:
+            last_id = int(start_id)
+        else:
+            async for msg in client.get_chat_history(from_id, limit=1):
+                last_id = msg.id
     except Exception:
         last_id = 0
+    try:
+        await db.save_live_progress(user_id, from_id, to_id, last_id)
+    except Exception:
+        pass
+    saved_id = last_id
+    poll_fails = 0
 
     while key in temp.LIVE_WATCHERS:
         await asyncio.sleep(3)
         try:
             new_msgs = []
-            async for msg in client.get_chat_history(from_id, limit=50):
+            # 200 covers a backlog left by a restart without costing anything
+            # when there is nothing new (the lazy iterator stops at last_id).
+            async for msg in client.get_chat_history(from_id, limit=200):
                 if msg.id <= last_id:
                     break
                 if msg.empty or msg.service:
@@ -460,25 +513,33 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
             for msg in reversed(new_msgs):
                 if key not in temp.LIVE_WATCHERS:
                     break
+                ok_f, _why = should_forward(msg, tf, seen)
+                live_meta = temp.LIVE_WATCHERS.get(key) or {}
+                if not ok_f:
+                    if _why != "empty":
+                        live_meta["filtered"] = live_meta.get("filtered", 0) + 1
+                    last_id = max(last_id, msg.id)
+                    continue
+                live_caption = build_output(msg, tf)
                 try:
                     ok, how = await transfer_message(
                         client, msg, dest_chat,
                         topic_id=topic_id,
+                        caption=live_caption,
+                        reply_markup=live_markup,
+                        protect_content=tf["protect"] or None,
                         uploader=notify_bot,
                         force_download=force_download,
                     )
                     if not ok:
-                        # restricted fail without fatal access error — log + skip
-                        err_str = str(how).lower()
-                        fatal_keywords = [
-                            "copyright", "banned", "blocked", "channel_private",
-                            "chat_write_forbidden", "user_banned_in_channel",
-                            "chat_admin_required", "forbidden", "not accessible",
-                            "channelprivate", "chatwriteforbidden", "userbannedinchannel"
-                        ]
-                        if any(k in err_str for k in fatal_keywords):
-                            raise RuntimeError(how)
+                        # One bad message must never kill the whole watcher.
                         logger.error(f"[LiveFwd] Transfer fail msg {msg.id}: {how}")
+                        await _live_trouble_notify(
+                            notify_bot, user_id, live_meta, from_id, dest_chat, topic_id,
+                            f"msg {msg.id}: {how}",
+                        )
+                    if ok:
+                        live_meta["sent"] = live_meta.get("sent", 0) + 1
                     last_id = max(last_id, msg.id)
                     flood_notified = False
                     await asyncio.sleep(0.5)
@@ -501,6 +562,9 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                         ok, how = await transfer_message(
                             client, msg, dest_chat,
                             topic_id=topic_id,
+                            caption=live_caption,
+                            reply_markup=live_markup,
+                            protect_content=tf["protect"] or None,
                             uploader=notify_bot,
                             force_download=force_download,
                         )
@@ -511,31 +575,20 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                     except Exception as retry_err:
                         logger.error(f"[LiveFwd] Retry failed msg {msg.id}: {retry_err}")
                 except Exception as e:
-                    err_str = str(e).lower()
-                    fatal_keywords = [
-                        "copyright", "banned", "blocked", "channel_private",
-                        "chat_write_forbidden", "user_banned_in_channel",
-                        "chat_admin_required", "forbidden", "not accessible",
-                        "channelprivate", "chatwriteforbidden", "userbannedinchannel"
-                    ]
-                    if any(k in err_str for k in fatal_keywords):
-                        logger.error(f"[LiveFwd] Fatal error on msg {msg.id}: {e}")
-                        try:
-                            await notify_bot.send_message(
-                                user_id,
-                                f"🚫 <b>Live Forward Stopped</b>\n\n"
-                                f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n\n"
-                                f"<b>Reason:</b> <code>{e}</code>\n\n"
-                                f"Channel may be blocked, copyright struck, or bot lost access.\n"
-                                f"Watcher has been removed."
-                            )
-                        except Exception:
-                            pass
-                        temp.LIVE_WATCHERS.pop(key, None)
-                        await db.remove_live_watcher(user_id, from_id, to_id)
-                        return
                     logger.error(f"[LiveFwd] Error msg {msg.id}: {e}")
+                    await _live_trouble_notify(
+                        notify_bot, user_id, live_meta, from_id, dest_chat, topic_id,
+                        f"msg {msg.id}: {e}",
+                    )
                     last_id = max(last_id, msg.id)
+
+            if last_id - saved_id >= 20:
+                try:
+                    await db.save_live_progress(user_id, from_id, to_id, last_id)
+                    saved_id = last_id
+                except Exception:
+                    pass
+            poll_fails = 0
 
         except FloodWait as e:
             wait = e.value
@@ -576,12 +629,38 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                 temp.LIVE_WATCHERS.pop(key, None)
                 await db.remove_live_watcher(user_id, from_id, to_id)
                 return
-            logger.error(f"[LiveFwd] Watcher crashed: {e}")
-            if auto_restart and key in temp.LIVE_WATCHERS:
-                logger.info(f"[LiveFwd] Auto-restarting in 10s...")
-                await asyncio.sleep(10)
-                continue
-            break
+            # Transient poll failures (flood, network, temporary access) must
+            # not kill the watcher: retry, and give up only after a long run.
+            poll_fails += 1
+            max_fails = 720 if auto_restart else 60
+            logger.error(f"[LiveFwd] Poll error #{poll_fails}: {e}")
+            # A dropped MTProto connection is the most common failure here:
+            # pyrogram leaves the client disconnected and every later call
+            # raises "Connection lost" forever, so retrying alone never heals.
+            try:
+                if not client.is_connected:
+                    logger.warning("[LiveFwd] Userbot client disconnected — reconnecting")
+                    await client.start()
+                    poll_fails = 0
+                    logger.info("[LiveFwd] Reconnected")
+            except Exception as rc_err:
+                logger.error(f"[LiveFwd] Reconnect failed: {rc_err}")
+            if poll_fails >= max_fails:
+                logger.error("[LiveFwd] Too many poll errors, stopping watcher.")
+                try:
+                    await notify_bot.send_message(
+                        user_id,
+                        f"🚫 <b>Live forward stopped</b>\n"
+                        f"From: <code>{from_id}</code> → <code>{format_dest_live(dest_chat, topic_id)}</code>\n\n"
+                        f"The source channel could not be read {poll_fails} times in a row: "
+                        f"<code>{str(e)[:200]}</code>\n\n"
+                        f"Start it again with /live once access is restored."
+                    )
+                except Exception:
+                    pass
+                break
+            await asyncio.sleep(10)
+            continue
 
     try:
         await client.stop()
@@ -611,8 +690,10 @@ async def _start_live_watcher(
     to_username=None,
     to_topic=None,
     force_download=False,
+    task_filters=None,
 ):
-    """Helper to start a watcher task and register it."""
+    """Helper to start a watcher task and register it.
+    task_filters: this watcher's own filters; defaults to a snapshot of /settings."""
     from .transfer import parse_dest
     # allow target as chat/topic
     dest_chat, parsed_topic = parse_dest(to_id)
@@ -645,8 +726,16 @@ async def _start_live_watcher(
     except Exception as e:
         return False, str(e)
 
+    if not task_filters:
+        task_filters = build_task_filters(await db.get_configs(user_id))
+    task_filters = normalize(task_filters)
+
     topic_label = f"/{to_topic}" if to_topic else ""
     temp.LIVE_WATCHERS[key] = {
+        "started_at": time.time(),
+        "sent": 0,
+        "filtered": 0,
+        "task_filters": task_filters,
         "client": client,
         "user_id": user_id,
         "conn_name": conn_name or "default",
@@ -666,6 +755,7 @@ async def _start_live_watcher(
         to_username=to_username,
         to_topic=to_topic,
         force_download=force_download,
+        task_filters=task_filters,
     )
     asyncio.create_task(
         _live_watcher(
@@ -862,7 +952,7 @@ async def cancel_pending_live(bot, message):
 @Client.on_message(filters.private & ~filters.command([
     "start", "fwd", "forward", "settings", "reset", "status",
     "live", "stoplive", "lives", "cancel", "addconn", "listconn", "useconn",
-    "delconn", "schedule", "listschedule", "cancelschedule", "help",
+    "delconn", "schedule", "listschedule", "cancelschedule", "help", "filters", "tasks",
     "broadcast", "resetall", "unequify", "save", "batchsave", "savelink", "cancelsave"
 ]))
 async def live_guided_flow(bot, message: Message):
@@ -1138,6 +1228,8 @@ async def restore_live_watchers(bot):
     try:
         watchers = await db.get_all_live_watchers()
         count = 0
+        restored = {}  # user_id -> list of "from -> to" labels
+        failed = []    # (user_id, label, error)
         async for w in watchers:
             user_id = w["user_id"]
             from_id = w["from_id"]
@@ -1160,6 +1252,10 @@ async def restore_live_watchers(bot):
                 temp.LIVE_WATCHERS[key] = {
                     "client": client,
                     "user_id": user_id,
+                    "started_at": time.time(),
+                    "sent": 0,
+                    "filtered": 0,
+                    "task_filters": w.get("task_filters"),
                     "conn_name": conn_name or "default",
                     "from_title": w.get("from_title") or str(from_id),
                     "to_title": w.get("to_title") or str(to_id),
@@ -1172,12 +1268,38 @@ async def restore_live_watchers(bot):
                     _live_watcher(
                         client, from_id, to_id, user_id, bot,
                         auto_restart=True, to_topic=to_topic, force_download=force_download,
+                        start_id=w.get("last_id") or None,
                     )
                 )
                 count += 1
+                restored.setdefault(user_id, []).append(
+                    f"{temp.LIVE_WATCHERS[key]['from_title']} → {temp.LIVE_WATCHERS[key]['to_title']}"
+                )
             except Exception as e:
                 logger.error(f"[AutoRestart] Failed to restore watcher {from_id}->{to_id}: {e}")
+                failed.append((user_id, f"{from_id} → {to_id}", str(e)))
         if count:
             logger.info(f"[AutoRestart] Restored {count} live watcher(s) from DB.")
+        # Tell the owner the watcher really is alive (or why it is not).
+        for user_id, lines in restored.items():
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"✅ <b>Live forward resumed</b> ({len(lines)})\n"
+                    + "\n".join(f"• <code>{l}</code>" for l in lines[:10])
+                    + "\n\nNew posts in the source channels are being forwarded.",
+                )
+            except Exception:
+                pass
+        for user_id, label, err in failed:
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"❌ <b>Live forward could not be restored</b>\n"
+                    f"<code>{label}</code>\n<code>{err[:300]}</code>\n\n"
+                    f"Start it again with /live.",
+                )
+            except Exception:
+                pass
     except Exception as e:
         logger.error(f"[AutoRestart] restore_live_watchers error: {e}")
