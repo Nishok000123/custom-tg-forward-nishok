@@ -540,6 +540,10 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                         )
                     if ok:
                         live_meta["sent"] = live_meta.get("sent", 0) + 1
+                        logger.info(
+                            f"[LiveFwd] Forwarded msg {msg.id} {from_id} -> "
+                            f"{format_dest_live(dest_chat, topic_id)}"
+                        )
                     last_id = max(last_id, msg.id)
                     flood_notified = False
                     await asyncio.sleep(0.5)

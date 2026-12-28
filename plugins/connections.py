@@ -537,7 +537,8 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                                     "copyright", "banned", "blocked", "channel_private",
                                     "chat_write_forbidden", "user_banned_in_channel",
                                     "chat_admin_required", "forbidden", "not accessible",
-                                    "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                                    "channelprivate", "chatwriteforbidden", "userbannedinchannel",
+                                    "channel_invalid"
                                 ]
                                 if any(k in err_str for k in fatal_keywords):
                                     raise RuntimeError(how)
@@ -574,7 +575,8 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                                 "copyright", "banned", "blocked", "channel_private",
                                 "chat_write_forbidden", "user_banned_in_channel",
                                 "chat_admin_required", "forbidden", "not accessible",
-                                "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                                "channelprivate", "chatwriteforbidden", "userbannedinchannel",
+                                    "channel_invalid"
                             ]
                             if any(k in err_str for k in fatal_keywords):
                                 logger.error(f"[Schedule {sched_id}] Fatal error: {e}")
@@ -614,7 +616,8 @@ async def _run_schedule(bot, user_id: int, sched_id: str, data: dict):
                     "copyright", "banned", "blocked", "channel_private",
                     "chat_write_forbidden", "user_banned_in_channel",
                     "chat_admin_required", "forbidden", "not accessible",
-                    "channelprivate", "chatwriteforbidden", "userbannedinchannel"
+                    "channelprivate", "chatwriteforbidden", "userbannedinchannel",
+                                    "channel_invalid"
                 ]
                 if any(k in err_str for k in fatal_keywords):
                     logger.error(f"[Schedule {sched_id}] Fatal outer error: {e}")
