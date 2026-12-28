@@ -712,7 +712,9 @@ async def cancelsched_btn(bot, query):
 
 async def _cancel_schedule(sched_id: str):
     task = SCHEDULE_TASKS.pop(sched_id, None)
-    if task:
+    # Cancelling the task we are currently running would abort this coroutine at
+    # the next await, so the schedule would never be deleted from the database.
+    if task and task is not asyncio.current_task():
         task.cancel()
     await db.delete_schedule(sched_id)
 
