@@ -256,7 +256,7 @@ async def schedule_cmd(bot, message: Message):
     "live", "stoplive", "lives", "cancel", "addconn", "listconn", "useconn",
     "delconn", "schedule", "listschedule", "cancelschedule", "help", "filters", "tasks",
     "broadcast", "resetall", "unequify", "save", "batchsave", "savelink"
-]))
+]), group=1)
 async def schedule_flow(bot, message: Message):
     """Handle multi-step schedule setup conversation."""
     user_id = message.from_user.id

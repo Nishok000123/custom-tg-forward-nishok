@@ -934,31 +934,12 @@ async def live_forward_setup(bot, message):
     )
 
 
-@Client.on_message(filters.private & filters.command("cancel"))
-async def cancel_pending_live(bot, message):
-    user_id = message.from_user.id
-    cleared = False
-    if user_id in PENDING_LIVE:
-        PENDING_LIVE.pop(user_id, None)
-        PENDING_LIVE_META.pop(user_id, None)
-        cleared = True
-    try:
-        from plugins.connections import PENDING_SCHEDULE
-        if user_id in PENDING_SCHEDULE:
-            PENDING_SCHEDULE.pop(user_id, None)
-            cleared = True
-    except Exception:
-        pass
-    if cleared:
-        return await message.reply("✅ Setup cancelled.")
-
-
 @Client.on_message(filters.private & ~filters.command([
     "start", "fwd", "forward", "settings", "reset", "status",
     "live", "stoplive", "lives", "cancel", "addconn", "listconn", "useconn",
     "delconn", "schedule", "listschedule", "cancelschedule", "help", "filters", "tasks",
     "broadcast", "resetall", "unequify", "save", "batchsave", "savelink", "cancelsave"
-]))
+]), group=2)
 async def live_guided_flow(bot, message: Message):
     """Guided /live multi-step conversation."""
     user_id = message.from_user.id

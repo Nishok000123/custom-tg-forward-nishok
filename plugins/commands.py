@@ -164,12 +164,39 @@ async def status_cmd(client, message):
 @Client.on_message(filters.private & filters.command("cancel"))
 async def cancel_forward(client, message):
     user_id = message.from_user.id
+    pending = []
+
+    # pending guided setups (/live, /schedule, /save) — only one can be active
+    try:
+        from plugins.regix import PENDING_LIVE, PENDING_LIVE_META
+        if PENDING_LIVE.pop(user_id, None) is not None:
+            PENDING_LIVE_META.pop(user_id, None)
+            pending.append("live forward setup")
+    except Exception:
+        pass
+    try:
+        from plugins.connections import PENDING_SCHEDULE
+        if PENDING_SCHEDULE.pop(user_id, None) is not None:
+            pending.append("schedule setup")
+    except Exception:
+        pass
+    try:
+        from plugins.save_restricted import PENDING_SAVE
+        if PENDING_SAVE.pop(user_id, None) is not None:
+            pending.append("save setup")
+    except Exception:
+        pass
+
     active = temp.lock.get(user_id, [])
-    if not active:
-        return await message.reply("No active batch forwards.")
     for fid in list(active):
         temp.CANCEL[fid] = True
-    await message.reply(f"⏹ Cancelling {len(active)} batch job(s)…")
+
+    lines = []
+    if pending:
+        lines.append("✅ Cancelled " + ", ".join(pending) + ".")
+    if active:
+        lines.append(f"⏹ Cancelling {len(active)} batch job(s)…")
+    await message.reply("\n".join(lines) if lines else "Nothing to cancel.")
 
 
 @Client.on_message(filters.private & filters.command("restart") & filters.user(Config.BOT_OWNER_ID))

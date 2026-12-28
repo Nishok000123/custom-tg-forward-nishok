@@ -232,7 +232,7 @@ async def cancelsave_cmd(bot, message: Message):
     "live", "stoplive", "lives", "cancel", "addconn", "listconn", "useconn",
     "delconn", "schedule", "listschedule", "cancelschedule", "help", "filters", "tasks",
     "broadcast", "resetall", "unequify", "save", "batchsave", "savelink", "cancelsave"
-]))
+]), group=3)
 async def save_flow(bot, message: Message):
     user_id = message.from_user.id
     if user_id not in PENDING_SAVE:
