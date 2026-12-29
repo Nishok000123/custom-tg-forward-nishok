@@ -4,11 +4,13 @@ Topic support: dest as chat_id or "chat_id/topic_id".
 """
 import os
 import re
+import html
 import asyncio
 import logging
 import tempfile
 from typing import Optional, Tuple, Any, Callable, Awaitable
 
+from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
 
 logger = logging.getLogger(__name__)
@@ -160,12 +162,18 @@ async def transfer_message(
             extra["protect_content"] = protect_content
         for sender in (uploader, client) if uploader is not client else (client,):
             try:
-                await sender.send_message(dest_chat, caption, disable_web_page_preview=True, **extra)
+                await sender.send_message(
+                    dest_chat, caption, parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True, **extra,
+                )
                 return True, "text-rewritten"
             except FloodWait as e:
                 await asyncio.sleep(e.value)
                 try:
-                    await sender.send_message(dest_chat, caption, disable_web_page_preview=True, **extra)
+                    await sender.send_message(
+                        dest_chat, caption, parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True, **extra,
+                    )
                     return True, "text-rewritten"
                 except Exception as e2:
                     last = e2
@@ -204,6 +212,7 @@ async def transfer_message(
             }
             if caption is not None:
                 copy_kw["caption"] = caption
+                copy_kw["parse_mode"] = ParseMode.HTML
             if reply_markup is not None:
                 copy_kw["reply_markup"] = reply_markup
             if protect_content is not None:
@@ -218,6 +227,7 @@ async def transfer_message(
                     from_chat_id=from_chat,
                     message_id=mid,
                     caption=caption,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
                     protect_content=protect_content,
                     **thread_kw,
@@ -240,51 +250,33 @@ async def transfer_message(
     if msg is None:
         return False, "no message"
 
-    # text only
+    # text / link-preview only (nothing downloadable)
     if (msg.text or msg.caption) and not _has_real_media(msg):
-        try:
-            await uploader.send_message(
-                dest_chat,
-                msg.text.html if hasattr(msg.text, "html") else msg.text,
-                reply_markup=reply_markup,
-                protect_content=protect_content,
-                **thread_kw,
-            )
-            return True, "text"
-        except Exception as e:
+        rich = msg.text if msg.text else msg.caption
+        body = getattr(rich, "html", None) or html.escape(str(rich))
+        preview = bool(
+            getattr(msg, "web_preview", None) or getattr(msg, "link_preview", None)
+        )
+        last = None
+        for sender in (uploader, client) if uploader is not client else (client,):
             try:
-                await client.send_message(
-                    dest_chat, msg.text, **thread_kw
+                await sender.send_message(
+                    dest_chat, body,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=not preview,
+                    reply_markup=reply_markup,
+                    protect_content=protect_content,
+                    **thread_kw,
                 )
-                return True, "text-client"
-            except Exception as e2:
-                return False, f"{e} | {e2}"
+                return True, "text"
+            except FloodWait as e:
+                last = f"FloodWait {e.value}s"
+                await asyncio.sleep(e.value)
+            except Exception as e:
+                last = e
+        return False, f"send text failed: {last}"
 
     if not _has_real_media(msg):
-        body = None
-        if msg.text:
-            body = msg.text.html if hasattr(msg.text, "html") else msg.text
-        elif msg.caption:
-            body = msg.caption.html if hasattr(msg.caption, "html") else msg.caption
-        if body:
-            # link-preview / text-only post: send as text (keep the preview)
-            try:
-                preview = not (msg.web_preview or msg.link_preview)
-            except AttributeError:
-                preview = False
-            for sender in (uploader, client) if uploader is not client else (client,):
-                try:
-                    await sender.send_message(
-                        dest_chat, body, disable_web_page_preview=not preview,
-                        reply_markup=reply_markup, protect_content=protect_content,
-                        **thread_kw,
-                    )
-                    return True, "text"
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                except Exception:
-                    continue
-            return False, "send text failed"
         # non-media non-text (service etc.)
         try:
             await client.copy_message(

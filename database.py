@@ -129,18 +129,47 @@ class Database:
       
     async def migrate_secrets(self) -> int:
         """Encrypt legacy plaintext sessions/tokens (and re-key old ones). Returns count."""
+        from secret_box import is_encrypted
         changed = 0
+        details = []
         async for doc in self.bot.find({}):
-            upd = {f: rotate(doc[f]) for f in SECRET_FIELDS if doc.get(f) and rotate(doc[f]) != doc[f]}
+            upd = {}
+            for f in SECRET_FIELDS:
+                v = doc.get(f)
+                if not v:
+                    continue
+                nv = rotate(v)
+                if nv != v:
+                    upd[f] = nv
+                    details.append(
+                        f"bots[{doc.get('user_id')}].{f}="
+                        f"{'plaintext' if not is_encrypted(v) else 'other-key'}"
+                    )
             if upd:
                 await self.bot.update_one({"_id": doc["_id"]}, {"$set": upd})
                 changed += 1
         async for doc in self.conn.find({}):
             bd = doc.get("bot_data") or {}
-            upd = {f"bot_data.{f}": rotate(bd[f]) for f in SECRET_FIELDS if bd.get(f) and rotate(bd[f]) != bd[f]}
+            upd = {}
+            for f in SECRET_FIELDS:
+                v = bd.get(f)
+                if not v:
+                    continue
+                nv = rotate(v)
+                if nv != v:
+                    upd[f"bot_data.{f}"] = nv
+                    details.append(
+                        f"conn[{doc.get('user_id')}/{doc.get('name')}].{f}="
+                        f"{'plaintext' if not is_encrypted(v) else 'other-key'}"
+                    )
             if upd:
                 await self.conn.update_one({"_id": doc["_id"]}, {"$set": upd})
                 changed += 1
+        if details:
+            import logging
+            logging.getLogger(__name__).info(
+                "migrate_secrets details: " + ", ".join(details)
+            )
         return changed
 
     async def get_bot(self, user_id: int):
