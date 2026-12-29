@@ -129,7 +129,12 @@ class CLIENT:
   
   async def add_bot(self, bot, message):
      user_id = int(message.from_user.id)
-     msg = await bot.ask(chat_id=user_id, text=BOT_TOKEN_TEXT)
+     try:
+        msg = await bot.ask(chat_id=user_id, text=BOT_TOKEN_TEXT, timeout=300)
+     except (asyncio.TimeoutError, TimeoutError):
+        msg = None
+     if msg is None:
+        return await bot.send_message(user_id, "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>")
      if msg.text=='/cancel':
         return await msg.reply('<b>process cancelled !</b>')
      elif not msg.forward_date:
@@ -164,7 +169,12 @@ class CLIENT:
      user_id = int(message.from_user.id)
      text = "<b>⚠️ DISCLAIMER ⚠️</b>\n\n<code>you can use your session for forward message from private chat to another chat.\nPlease add your pyrogram session with your own risk. Their is a chance to ban your account. My developer is not responsible if your account may get banned.</code>"
      await bot.send_message(user_id, text=text)
-     msg = await bot.ask(chat_id=user_id, text="<b>send your pyrogram session.\nGet it from trusted sources.\n\n/cancel - cancel the process</b>")
+     try:
+        msg = await bot.ask(chat_id=user_id, text="<b>send your pyrogram session.\nGet it from trusted sources.\n\n/cancel - cancel the process</b>", timeout=300)
+     except (asyncio.TimeoutError, TimeoutError):
+        msg = None
+     if msg is None:
+        return await bot.send_message(user_id, "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>")
      if msg.text=='/cancel':
         return await msg.reply('<b>process cancelled !</b>')
      elif len(msg.text) < SESSION_STRING_SIZE:

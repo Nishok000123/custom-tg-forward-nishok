@@ -3,6 +3,7 @@ from database import db
 from translation import Translation
 from pyrogram import Client, filters
 from .test import get_configs, update_configs, CLIENT, parse_buttons
+from .utils import ask_or_none, listen_or_none
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 CLIENT = CLIENT()
@@ -88,7 +89,12 @@ async def settings_query(bot, query):
              "• Forum topic: <code>-100CHAT_ID/TOPIC_ID</code>\n\n"
              "/cancel — cancel this process"
          )
-         chat_msg = await bot.listen(chat_id=user_id, timeout=300)
+         chat_msg = await listen_or_none(bot, user_id, timeout=300)
+         if chat_msg is None:
+             return await text.edit_text(
+                 "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>",
+                 reply_markup=InlineKeyboardMarkup(buttons)
+             )
 
          if chat_msg.text and chat_msg.text.strip().lower() == "/cancel":
              await chat_msg.delete()
@@ -232,7 +238,11 @@ async def settings_query(bot, query):
      await query.message.delete()
      try:
          text = await bot.send_message(query.message.chat.id, "Send your custom caption\n/cancel - <code>cancel this process</code>")
-         caption = await bot.listen(chat_id=user_id, timeout=300)
+         caption = await listen_or_none(bot, user_id, timeout=300)
+         if caption is None:
+            return await text.edit_text(
+                  "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>",
+                  reply_markup=InlineKeyboardMarkup(buttons))
          if caption.text=="/cancel":
             await caption.delete()
             return await text.edit_text(
@@ -274,7 +284,9 @@ async def settings_query(bot, query):
      await query.message.delete()
      try:
          txt = await bot.send_message(user_id, text="**Send custom button.\n\nFORMAT:**\n`[label][buttonurl:https://t.me/channel]`\n")
-         ask = await bot.listen(chat_id=user_id, timeout=300)
+         ask = await listen_or_none(bot, user_id, timeout=300)
+         if ask is None:
+            return await txt.edit_text("**\u23f1 No answer after 5 minutes \u2014 process cancelled.**")
          button = parse_buttons(ask.text.html)
          if not button:
             await ask.delete()
@@ -319,7 +331,9 @@ async def settings_query(bot, query):
 
   elif type=="addurl":
      await query.message.delete()
-     uri = await bot.ask(user_id, "<b>please send your mongodb url.</b>\n\n<i>get your Mongodb url from [here](https://mongodb.com)</i>", disable_web_page_preview=True)
+     uri = await ask_or_none(bot, user_id, "<b>please send your mongodb url.</b>\n\n<i>get your Mongodb url from [here](https://mongodb.com)</i>", disable_web_page_preview=True, timeout=300)
+     if uri is None:
+        return await bot.send_message(user_id, "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>", reply_markup=InlineKeyboardMarkup(buttons))
      if uri.text=="/cancel":
         return await uri.reply_text(
                   "<b>process canceled !</b>",
@@ -390,7 +404,9 @@ async def settings_query(bot, query):
       
   elif type == "add_extension":
     await query.message.delete() 
-    ext = await bot.ask(user_id, text="**please send your extensions (seperete by space)**")
+    ext = await ask_or_none(bot, user_id, text="**please send your extensions (seperete by space)**", timeout=300)
+    if ext is None:
+       return await bot.send_message(user_id, "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>", reply_markup=InlineKeyboardMarkup(buttons))
     if ext.text == '/cancel':
        return await ext.reply_text(
                   "<b>process canceled</b>",
@@ -423,7 +439,9 @@ async def settings_query(bot, query):
                                    reply_markup=InlineKeyboardMarkup(buttons))
   elif type == "add_keyword":
     await query.message.delete()
-    ask = await bot.ask(user_id, text="**please send the keywords (seperete by space)**")
+    ask = await ask_or_none(bot, user_id, text="**please send the keywords (seperete by space)**", timeout=300)
+    if ask is None:
+       return await bot.send_message(user_id, "<b>\u23f1 No answer after 5 minutes \u2014 process cancelled.</b>", reply_markup=InlineKeyboardMarkup(buttons))
     if ask.text == '/cancel':
        return await ask.reply_text(
                   "<b>process canceled</b>",

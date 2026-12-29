@@ -14,6 +14,22 @@ from pyrogram.errors import (
 
 STATUS = {}
 
+
+async def ask_or_none(bot, chat_id, **kwargs):
+    """bot.ask that returns None instead of raising asyncio.TimeoutError."""
+    try:
+        return await bot.ask(chat_id, **kwargs)
+    except (asyncio.TimeoutError, TimeoutError):
+        return None
+
+
+async def listen_or_none(bot, chat_id, **kwargs):
+    """bot.listen that returns None instead of raising asyncio.TimeoutError."""
+    try:
+        return await bot.listen(chat_id, **kwargs)
+    except (asyncio.TimeoutError, TimeoutError):
+        return None
+
 class STS:
     def __init__(self, id):
         self.id = id

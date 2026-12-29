@@ -4,7 +4,7 @@ No need to pre-add targets in settings.
 """
 import re
 import asyncio
-from .utils import STS, resolve_chat, format_chat_label, get_client_for_user
+from .utils import STS, resolve_chat, format_chat_label, get_client_for_user, ask_or_none
 from database import db
 from config import temp
 from translation import Translation
@@ -161,7 +161,7 @@ async def run(bot, message):
             reply_markup=ReplyKeyboardRemove(),
         )
         while True:
-            src_msg = await bot.ask(message.chat.id, "➕ Source (or <code>done</code>):", timeout=600)
+            src_msg = await ask_or_none(bot, message.chat.id, "➕ Source (or <code>done</code>):", timeout=600)
             if not src_msg:
                 return await message.reply(Translation.CANCEL)
             t = (src_msg.text or "").strip().lower() if src_msg.text else ""
@@ -180,14 +180,18 @@ async def run(bot, message):
 
             # Saved Messages extra steps
             if entry.get("needs_saved_setup"):
-                mode_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_MODE)
+                mode_msg = await ask_or_none(bot, message.chat.id, Translation.SAVED_MSG_MODE, timeout=600)
+                if mode_msg is None:
+                    return await message.reply("⏱ Timed out — run /save again.")
                 if mode_msg.text and mode_msg.text.startswith("/"):
                     return await message.reply(Translation.CANCEL)
                 if mode_msg.text and ("live" in mode_msg.text.lower() or mode_msg.text.strip() == "2"):
                     entry["continuous"] = True
                     entry["last_msg_id"] = 1_000_000
                 else:
-                    limit_msg = await bot.ask(message.chat.id, Translation.SAVED_MSG_LIMIT)
+                    limit_msg = await ask_or_none(bot, message.chat.id, Translation.SAVED_MSG_LIMIT, timeout=600)
+                    if limit_msg is None:
+                        return await message.reply("⏱ Timed out — run /save again.")
                     if limit_msg.text and limit_msg.text.startswith("/"):
                         return await message.reply(Translation.CANCEL)
                     if limit_msg.text and limit_msg.text.lower() == "all":
@@ -229,7 +233,7 @@ async def run(bot, message):
         )
 
         while True:
-            tgt_msg = await bot.ask(message.chat.id, "➕ Target (or <code>done</code>):", timeout=600)
+            tgt_msg = await ask_or_none(bot, message.chat.id, "➕ Target (or <code>done</code>):", timeout=600)
             if not tgt_msg:
                 return await message.reply(Translation.CANCEL, reply_markup=ReplyKeyboardRemove())
             t = (tgt_msg.text or "").strip() if tgt_msg.text else ""
@@ -271,7 +275,9 @@ async def run(bot, message):
         await message.reply("…", reply_markup=ReplyKeyboardRemove())
 
         # ── SKIP + MODE ──────────────────────────────────────────────────────
-        skipno = await bot.ask(message.chat.id, Translation.SKIP_MSG)
+        skipno = await ask_or_none(bot, message.chat.id, Translation.SKIP_MSG, timeout=600)
+        if skipno is None:
+            return await message.reply("⏱ Timed out — run /save again.")
         if skipno.text and skipno.text.startswith("/"):
             return await message.reply(Translation.CANCEL)
         try:
@@ -279,13 +285,17 @@ async def run(bot, message):
         except ValueError:
             skip_n = 0
 
-        mode_ask = await bot.ask(
+        mode_ask = await ask_or_none(
+            bot,
             message.chat.id,
             "<b>✦ Transfer mode</b>\n\n"
             "• <code>auto</code> — copy, then download if restricted\n"
             "• <code>download</code> — always download+reupload\n\n"
             "Send <code>auto</code> or <code>download</code>",
+            timeout=600,
         )
+        if mode_ask is None:
+            return await message.reply("⏱ Timed out — run /save again.")
         if mode_ask.text and mode_ask.text.startswith("/"):
             return await message.reply(Translation.CANCEL)
         force_download = "download" in (mode_ask.text or "").lower() or (mode_ask.text or "").strip() == "2"
