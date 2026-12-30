@@ -638,17 +638,46 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
             poll_fails += 1
             max_fails = 720 if auto_restart else 60
             logger.error(f"[LiveFwd] Poll error #{poll_fails}: {e}")
-            # A dropped MTProto connection is the most common failure here:
-            # pyrogram leaves the client disconnected and every later call
-            # raises "Connection lost" forever, so retrying alone never heals.
-            try:
-                if not client.is_connected:
-                    logger.warning("[LiveFwd] Userbot client disconnected — reconnecting")
-                    await client.start()
+            # A dropped MTProto connection is the most common failure here, and
+            # client.is_connected stays True while the transport is dead (the
+            # client saw a healthy socket, then the network died under it), so
+            # trusting the flag alone leaves the watcher spinning for hours on
+            # "Connection lost". Reset the client outright on the first failure
+            # and then with growing patience.
+            if poll_fails in (1, 4, 8, 16, 32, 64) or not client.is_connected:
+                try:
+                    logger.warning(
+                        f"[LiveFwd] Resetting userbot connection (fail #{poll_fails})"
+                    )
+                    meta = temp.LIVE_WATCHERS.get(key) or {}
+                    conn_name = meta.get("conn_name")
+                    if conn_name in (None, "", "default"):
+                        conn_name = None
+                    fresh, fresh_err = await asyncio.wait_for(
+                        get_client_for_user(user_id, conn_name), 120
+                    )
+                    if fresh:
+                        old = client
+                        client = fresh
+                        meta["client"] = fresh
+                        try:
+                            await asyncio.wait_for(old.stop(), 20)
+                        except Exception:
+                            pass
+                        logger.info("[LiveFwd] Reconnected with a fresh client")
+                    else:
+                        logger.error(f"[LiveFwd] Could not recreate client: {fresh_err}")
+                        await asyncio.wait_for(client.start(), 90)
+                        logger.info("[LiveFwd] Reconnected in place")
                     poll_fails = 0
-                    logger.info("[LiveFwd] Reconnected")
-            except Exception as rc_err:
-                logger.error(f"[LiveFwd] Reconnect failed: {rc_err}")
+                except Exception as rc_err:
+                    logger.error(f"[LiveFwd] Reconnect failed: {rc_err}")
+            if poll_fails in (10, 60, 300):
+                await _live_trouble_notify(
+                    notify_bot, user_id, temp.LIVE_WATCHERS.get(key) or {},
+                    from_id, dest_chat, topic_id,
+                    f"still failing ({poll_fails}x): {e}",
+                )
             if poll_fails >= max_fails:
                 logger.error("[LiveFwd] Too many poll errors, stopping watcher.")
                 try:
