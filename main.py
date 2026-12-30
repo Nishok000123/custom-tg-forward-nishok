@@ -17,7 +17,31 @@ ENABLE_DASHBOARD = os.environ.get("ENABLE_DASHBOARD", "").strip().lower() in (
 
 # ── Minimal health only (keeps HF Space port alive) ───────────────────────────
 async def handle_health(request):
-    """No HTML, no bot name, no stats — just prove the process is up."""
+    """Prove the process is up, and fail loudly if a live watcher has stalled.
+
+    A stalled watcher is the failure that used to go unnoticed for hours: the
+    container is healthy while the userbot connection is dead. Returning 503
+    lets an uptime monitor on /health catch it without reading logs.
+    """
+    try:
+        from config import temp
+        now = time.time()
+        watchers = list((temp.LIVE_WATCHERS or {}).items())
+        stalled = []
+        for (from_id, to_id), m in watchers:
+            if not isinstance(m, dict):
+                continue
+            task = m.get("task")
+            last = float(m.get("alive_at") or m.get("started_at") or now)
+            if (task is not None and task.done()) or now - last > 900:
+                stalled.append(f"{from_id}->{to_id}")
+        if stalled:
+            return web.json_response(
+                {"status": "degraded", "watchers": len(watchers), "stalled": stalled},
+                status=503,
+            )
+    except Exception:
+        pass
     return web.Response(text="ok", content_type="text/plain")
 
 

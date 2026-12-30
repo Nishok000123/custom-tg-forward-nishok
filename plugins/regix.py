@@ -466,6 +466,9 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
     last_id = 0
     flood_notified = False
     meta = temp.LIVE_WATCHERS.get(key, {})
+    if key in temp.LIVE_WATCHERS:
+        temp.LIVE_WATCHERS[key]["task"] = asyncio.current_task()
+        temp.LIVE_WATCHERS[key]["alive_at"] = time.time()
     force_download = force_download or meta.get("force_download", False)
     topic_id = to_topic if to_topic is not None else meta.get("to_topic")
     dest_chat = to_id
@@ -593,6 +596,11 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
                 except Exception:
                     pass
             poll_fails = 0
+            # heartbeat: the supervisor restarts the watcher if this goes stale
+            live = temp.LIVE_WATCHERS.get(key)
+            if live is not None:
+                live["alive_at"] = time.time()
+                live["last_id"] = last_id
 
         except FloodWait as e:
             wait = e.value
@@ -710,6 +718,94 @@ async def _live_watcher(client, from_id, to_id, user_id, notify_bot, auto_restar
         pass
 
 
+_LIVE_SUPERVISOR = {"task": None}
+
+
+async def _respawn_watcher(key, bot):
+    """Rebuild one watcher's userbot client and restart its task. True on success."""
+    meta = temp.LIVE_WATCHERS.get(key)
+    if not meta:
+        return False
+    from_id, to_id = key
+    now = time.time()
+    if now - float(meta.get("_last_respawn") or 0) < 25:
+        return False
+    meta["_last_respawn"] = now
+    user_id = meta.get("user_id")
+    conn_name = meta.get("conn_name")
+    if conn_name in (None, "", "default"):
+        conn_name = None
+    try:
+        client, err = await asyncio.wait_for(
+            get_client_for_user(user_id, conn_name), 120
+        )
+    except Exception as e:
+        client, err = None, str(e)
+    if not client:
+        meta["_respawn_fails"] = meta.get("_respawn_fails", 0) + 1
+        logger.error(f"[LiveFwd] Supervisor could not rebuild client for {key}: {err}")
+        if meta["_respawn_fails"] in (3, 10, 30):
+            await _live_trouble_notify(
+                bot, user_id, meta, from_id, to_id, meta.get("to_topic"),
+                f"watcher restart failed {meta['_respawn_fails']}x: {err}",
+            )
+        return False
+    old_task = meta.get("task")
+    old_client = meta.get("client")
+    if old_task is not None and not old_task.done():
+        old_task.cancel()
+    meta["client"] = client
+    meta["alive_at"] = time.time()
+    meta["_respawn_fails"] = 0
+    meta["task"] = asyncio.create_task(
+        _live_watcher(
+            client, from_id, to_id, user_id, bot,
+            auto_restart=True,
+            to_topic=meta.get("to_topic"),
+            force_download=bool(meta.get("force_download")),
+            start_id=meta.get("last_id") or None,
+        )
+    )
+    if old_client is not None and old_client is not client:
+        try:
+            await asyncio.wait_for(old_client.stop(), 15)
+        except Exception:
+            pass
+    logger.warning(
+        f"[LiveFwd] Supervisor restarted watcher {from_id} -> {to_id}"
+    )
+    return True
+
+
+async def _live_supervisor(bot):
+    """Keeps every live watcher alive: restarts dead or stalled ones."""
+    while True:
+        await asyncio.sleep(45)
+        try:
+            for key in list(temp.LIVE_WATCHERS.keys()):
+                meta = temp.LIVE_WATCHERS.get(key)
+                if not meta:
+                    continue
+                task = meta.get("task")
+                dead = task is None or task.done()
+                stalled = time.time() - float(meta.get("alive_at") or 0) > 420
+                if dead or stalled:
+                    logger.warning(
+                        f"[LiveFwd] Supervisor: watcher {key} "
+                        f"{'died' if dead else 'stalled'} — restarting"
+                    )
+                    await _respawn_watcher(key, bot)
+        except Exception as e:
+            logger.error(f"[LiveFwd] Supervisor error: {e}")
+
+
+def ensure_live_supervisor(bot):
+    t = _LIVE_SUPERVISOR.get("task")
+    if t is None or t.done():
+        _LIVE_SUPERVISOR["task"] = asyncio.create_task(_live_supervisor(bot))
+        logger.info("[LiveFwd] Supervisor started")
+
+
 async def _start_live_watcher(
     bot,
     user_id,
@@ -790,12 +886,15 @@ async def _start_live_watcher(
         force_download=force_download,
         task_filters=task_filters,
     )
-    asyncio.create_task(
+    temp.LIVE_WATCHERS[key]["client"] = client
+    temp.LIVE_WATCHERS[key]["task"] = asyncio.create_task(
         _live_watcher(
             client, from_id, to_id, user_id, bot,
             auto_restart=True, to_topic=to_topic, force_download=force_download,
         )
     )
+    temp.LIVE_WATCHERS[key]["last_id"] = None
+    ensure_live_supervisor(bot)
     return True, "ok"
 
 
@@ -1278,7 +1377,8 @@ async def restore_live_watchers(bot):
                     "to_topic": to_topic,
                     "force_download": force_download,
                 }
-                asyncio.create_task(
+                temp.LIVE_WATCHERS[key]["last_id"] = w.get("last_id")
+                temp.LIVE_WATCHERS[key]["task"] = asyncio.create_task(
                     _live_watcher(
                         client, from_id, to_id, user_id, bot,
                         auto_restart=True, to_topic=to_topic, force_download=force_download,
@@ -1294,6 +1394,7 @@ async def restore_live_watchers(bot):
                 failed.append((user_id, f"{from_id} → {to_id}", str(e)))
         if count:
             logger.info(f"[AutoRestart] Restored {count} live watcher(s) from DB.")
+        ensure_live_supervisor(bot)
         # Tell the owner the watcher really is alive (or why it is not).
         for user_id, lines in restored.items():
             try:
